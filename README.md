@@ -5,10 +5,6 @@ CO2 Sensor which sends messages to the RFM69 Server over 433 MHz.
 # Arduino UNO
 Temperature and Humidity Sensor (EmonTH) which sends data over 433 MHz to RFM69 Server.
 
-# Arduino Mega
-Weihnachtsfenster 2026: SPI-controlled TMC5160 crane with X/Z axes, four illuminated
-hoods and an unloaded standby position. See [setup and calibration](ArduinoMega/Weihnachtsfenster2026/README.md).
-
 # ESP8266
 Lightswitch connected to an IO Ports to send switch commands via UDP to a server (for example Crestron).
 Receive ARTNET commands over WIFI and sends them to a DMX Controller for LED Scene Control.
