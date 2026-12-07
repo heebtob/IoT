@@ -2,6 +2,22 @@
 #include <Arduino.h>
 #include <SPI.h>
 
+#if CRANE_SERIAL_OUTPUT
+#define CRANE_SERIAL_BEGIN(baud) Serial.begin(baud)
+#define CRANE_SERIAL_PRINT(value) Serial.print(value)
+#define CRANE_SERIAL_PRINTLN(value) Serial.println(value)
+#else
+#define CRANE_SERIAL_BEGIN(baud)                                                                   \
+  do {                                                                                             \
+  } while (0)
+#define CRANE_SERIAL_PRINT(value)                                                                  \
+  do {                                                                                             \
+  } while (0)
+#define CRANE_SERIAL_PRINTLN(value)                                                                \
+  do {                                                                                             \
+  } while (0)
+#endif
+
 using namespace Config;
 
 // Beide Achsen nutzen die SPI-Chip-Select-Pins; STEP/DIR werden nicht verwendet.
@@ -57,41 +73,47 @@ void allLightsOff() {
   }
 }
 
-// Zustandswechsel und Zeitmessung zentralisieren; der serielle Monitor zeigt
-// den numerischen Wert aus der State-Aufzaehlung an.
+// Zustandswechsel und Zeitmessung zentralisieren. Bei aktivierter serieller
+// Diagnose wird der numerische Wert aus der State-Aufzaehlung ausgegeben.
 void enter(State next, uint32_t now) {
   state = next;
   stateAt = now;
-  Serial.print(F("Zustand: "));
-  Serial.println(static_cast<uint8_t>(state));
+  CRANE_SERIAL_PRINT(F("Zustand: "));
+  CRANE_SERIAL_PRINTLN(static_cast<uint8_t>(state));
 }
 
 // Ein Fehler stoppt Bewegungen, behaelt aber Magnet und Haltestrom bei.
 // Schneekugelrelais wird aus Sicherheitsgruenden nicht als Standby aktiviert.
 void fault(const __FlashStringHelper *reason, uint32_t now) {
+#if !CRANE_SERIAL_OUTPUT
+  (void)reason;
+#endif
   xAxis.freeze();
   zAxis.freeze();
   // Magnet und Haltestrom bleiben unveraendert: schwebende Last nicht abwerfen.
   relay(SNOWGLOBE_RELAY, false);
-  Serial.print(F("FEHLER: "));
-  Serial.println(reason);
+  CRANE_SERIAL_PRINT(F("FEHLER: "));
+  CRANE_SERIAL_PRINTLN(reason);
   enter(State::FAULT, now);
 }
 
 // Prueft, ob die eingestellte Geometrie in sich plausibel ist. Das ersetzt
 // weder Messungen noch eine mechanische Abnahme der Aufsetzpunkte.
 bool configurationValid() {
-  if (X_RSENSE_OHM <= 0 || Z_RSENSE_OHM <= 0 || X_MIN <= 0 || X_MAX <= X_MIN || Z_MIN <= 0 ||
+  if (X_RSENSE_OHM <= 0 || Z_RSENSE_OHM <= 0 || X_DRIVE_DIAMETER_MM <= 0 ||
+      Z_MOTOR_GEAR_DIAMETER_MM <= 0 || Z_DRUM_GEAR_DIAMETER_MM <= 0 ||
+      Z_CABLE_DRUM_DIAMETER_MM <= 0 || X_MIN <= 0 || X_MAX <= X_MIN || Z_MIN <= 0 ||
       Z_MAX <= Z_MIN || Z_LIFT < Z_MIN || Z_LIFT >= Z_FREE_LIMIT || Z_FREE_LIMIT >= Z_MAX ||
-      PLATE_X_TOLERANCE <= 0 || JOG_STEPS <= 0 || JOG_STEPS > X_MAX - X_MIN ||
-      JOG_STEPS > Z_FREE_LIMIT - Z_MIN || RELEASE_LIFT <= 0 || LIGHT_LIFT_THRESHOLD <= 0 ||
-      X_HOME_BACKOFF < X_MIN || X_HOME_BACKOFF > X_MAX || Z_HOME_BACKOFF <= 0 ||
-      Z_HOME_BACKOFF >= Z_FREE_LIMIT || X_HOME_MAX_TRAVEL <= X_MAX || Z_HOME_MAX_TRAVEL <= Z_MAX ||
-      X_VMAX == 0 || Z_VMAX == 0 || X_VMAX > 0x7FFFFF || Z_VMAX > 0x7FFFFF || X_HOME_VMAX == 0 ||
-      X_HOME_VMAX > 0x7FFFFF || Z_HOME_VMAX == 0 || Z_HOME_VMAX > 0x7FFFFF ||
-      Z_HOME_SLOW_VMAX == 0 || Z_HOME_SLOW_VMAX > Z_HOME_VMAX || ACCELERATION == 0 ||
-      X_STALL_THRESHOLD < -64 || X_STALL_THRESHOLD > 63 || X_STALL_TCOOLTHRS == 0 ||
-      X_STALL_TCOOLTHRS > 0xFFFFF || HOME_TIMEOUT_MS <= X_STALL_ARM_MS || MOVE_TIMEOUT_MS == 0) {
+      PLATE_X_TOLERANCE <= 0 || X_JOG_STEPS <= 0 || Z_JOG_STEPS <= 0 ||
+      X_JOG_STEPS > X_MAX - X_MIN || Z_JOG_STEPS > Z_FREE_LIMIT - Z_MIN || RELEASE_LIFT <= 0 ||
+      LIGHT_LIFT_THRESHOLD <= 0 || X_HOME_BACKOFF < X_MIN || X_HOME_BACKOFF > X_MAX ||
+      Z_HOME_BACKOFF <= 0 || Z_HOME_BACKOFF >= Z_FREE_LIMIT || X_HOME_MAX_TRAVEL <= X_MAX ||
+      Z_HOME_MAX_TRAVEL <= Z_MAX || X_VMAX == 0 || Z_VMAX == 0 || X_VMAX > 0x7FFFFF ||
+      Z_VMAX > 0x7FFFFF || X_HOME_VMAX == 0 || X_HOME_VMAX > 0x7FFFFF || Z_HOME_VMAX == 0 ||
+      Z_HOME_VMAX > 0x7FFFFF || Z_HOME_SLOW_VMAX == 0 || Z_HOME_SLOW_VMAX > Z_HOME_VMAX ||
+      ACCELERATION == 0 || X_STALL_THRESHOLD < -64 || X_STALL_THRESHOLD > 63 ||
+      X_STALL_TCOOLTHRS == 0 || X_STALL_TCOOLTHRS > 0xFFFFF || HOME_TIMEOUT_MS <= X_STALL_ARM_MS ||
+      MOVE_TIMEOUT_MS == 0) {
     return false;
   }
 
@@ -206,9 +228,9 @@ void runManual(uint32_t now) {
   const int8_t zDirection = downButton.held() - upButton.held();
   // Eine Achse pro Jog-Segment; Vertikal hat Vorrang.
   if (zDirection < 0 && zAxis.position > Z_MIN) {
-    moveZ(max(Z_MIN, zAxis.position - JOG_STEPS), now);
+    moveZ(max(Z_MIN, zAxis.position - Z_JOG_STEPS), now);
   } else if (zDirection > 0 && zAxis.position < Z_FREE_LIMIT) {
-    moveZ(min(Z_FREE_LIMIT, zAxis.position + JOG_STEPS), now);
+    moveZ(min(Z_FREE_LIMIT, zAxis.position + Z_JOG_STEPS), now);
   } else if (zDirection > 0 && zAxis.position >= Z_FREE_LIMIT && xDirection == 0) {
     const int8_t hood = hoodAt(xAxis.position);
     if (hood >= 0 && zAxis.position == Z_FREE_LIMIT) {
@@ -217,7 +239,7 @@ void runManual(uint32_t now) {
       moveX(HOODS[activeHood].x, now);
     }
   } else if (zDirection == 0 && xDirection != 0 && zAxis.position <= Z_FREE_LIMIT) {
-    const int32_t target = constrain(xAxis.position + xDirection * JOG_STEPS, X_MIN, X_MAX);
+    const int32_t target = constrain(xAxis.position + xDirection * X_JOG_STEPS, X_MIN, X_MAX);
     if (target != xAxis.position) {
       moveX(target, now);
     }
@@ -497,7 +519,7 @@ void runState(uint32_t now) {
 }
 
 void setup() {
-  Serial.begin(115200);
+  CRANE_SERIAL_BEGIN(115200);
   // Erst OUTPUT setzen und danach den sicheren AUS-Pegel schreiben. Beim
   // umgekehrten Ablauf koennte der Pull-up einen Relaisimpuls ausloesen.
   pinMode(MAGNET_RELAY, OUTPUT);
@@ -531,7 +553,8 @@ void setup() {
   xAxis.enable(false);
   zAxis.enable(false);
   if (!CONFIGURATION_CONFIRMED || !configurationValid()) {
-    Serial.println(F("GESPERRT: Config.h kalibrieren und bestaetigen. Kein Ausschalt-Signal!"));
+    CRANE_SERIAL_PRINTLN(
+        F("GESPERRT: Config.h kalibrieren und bestaetigen. Kein Ausschalt-Signal!"));
     return;
   }
   xAxis.begin(X_CURRENT_MA, X_REVERSE, 0.5f);
