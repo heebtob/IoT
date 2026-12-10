@@ -133,7 +133,8 @@ constexpr uint32_t LED_TEST_BACKGROUND_MS = 1000;
 constexpr uint32_t LED_TEST_HOODS_MS = 2000; // Je Haube.
 // Inaktivitaet bezieht sich auf Startknopf und Joystick, nicht auf Motorbewegung.
 constexpr uint32_t STANDBY_TIMEOUT_MS = 180000;
-constexpr uint32_t STANDBY_BLINK_MS = 500;
+constexpr uint32_t STANDBY_LED_ON_MS = 2000;
+constexpr uint32_t STANDBY_LED_OFF_MS = 1000;
 constexpr uint32_t CONTROL_PERIOD_MS = 10;
 constexpr uint32_t HEALTH_PERIOD_MS = 100;
 } // namespace Config
@@ -147,4 +148,5 @@ static_assert(Config::HOME_TIMEOUT_MS > Config::HOME_SWITCH_DEBOUNCE_MS,
               "Endschalter-Zeitlimit muss laenger als die Entprellung sein");
 static_assert(Config::MICROSTEPS == 256, "Mechanik-Kalibrierung erwartet 256 Mikroschritte");
 static_assert(Config::PARK_HOOD < Config::HOOD_COUNT, "Ungueltige Parkhaube");
-static_assert(Config::STANDBY_BLINK_MS > 0, "Standby-Blinkzeit muss positiv sein");
+static_assert(Config::STANDBY_LED_ON_MS > 0 && Config::STANDBY_LED_OFF_MS > 0,
+              "Standby-LED-Zeiten muessen positiv sein");

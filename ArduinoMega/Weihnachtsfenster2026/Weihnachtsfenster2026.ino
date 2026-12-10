@@ -155,8 +155,9 @@ void enterStandby(uint32_t now) {
 
 void updateStandbyLed(uint32_t now) {
   if (state == State::STANDBY) {
+    const uint32_t cycle = STANDBY_LED_ON_MS + STANDBY_LED_OFF_MS;
     digitalWrite(STANDBY_LED,
-                 ((now - stateAt) / STANDBY_BLINK_MS) % 2 == 0 ? HIGH : LOW);
+                 (now - stateAt) % cycle < STANDBY_LED_ON_MS ? HIGH : LOW);
   } else if (state == State::LOCKED || state == State::FAULT) {
     digitalWrite(STANDBY_LED, ((now - stateAt) / 250) % 2 == 0 ? HIGH : LOW);
   } else {
