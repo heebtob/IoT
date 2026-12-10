@@ -78,6 +78,26 @@ public:
     driver.RAMPMODE(0);
   }
 
+  // Bremst eine laufende Positionierfahrt mit der normalen Rampe ab. Das neue
+  // Ziel liegt hinter dem Bremsweg v^2 / (256 * AMAX) plus einem Regelzyklus
+  // Reserve, aber nie hinter dem bisherigen (bereits geprueften) Ziel.
+  void decelerate(uint32_t now) {
+    const int32_t speed = abs(velocity);
+    const int32_t brake =
+        static_cast<int32_t>(static_cast<int64_t>(speed) * speed /
+                             (256L * Config::ACCELERATION)) +
+        speed / 64 + 1;
+    int32_t stop = position;
+    if (velocity > 0) {
+      stop += brake;
+    } else if (velocity < 0) {
+      stop -= brake;
+    }
+    target = constrain(stop, min(position, target), max(position, target));
+    commandAt = now;
+    driver.XTARGET(target);
+  }
+
   // Konstantfahrt in negativer Richtung, nur fuer die begrenzte Referenzsuche.
   void seekNegative(uint32_t speed, uint32_t now) {
     commandAt = now;
@@ -153,7 +173,7 @@ private:
 enum class State : uint8_t {
   LOCKED,           // Konfiguration nicht bestaetigt: keine Bewegung.
   LED_TEST_BACKGROUND, // Einschalttest: Hintergrund kurz einschalten.
-  LED_TEST_HOODS,      // Einschalttest: alle Haubenlichter kurz einschalten.
+  LED_TEST_HOODS,      // Einschalttest: Hauben einzeln nacheinander einschalten.
   HOME_SWITCH_INIT, // Vor dem Referenzieren beide Taster stabil einlesen.
   HOME_Z_RELEASE,   // Einen beim Start gedrueckten Z-Taster freifahren.
   HOME_Z_FAST,      // Obere Z-Referenz schnell suchen.
@@ -174,7 +194,7 @@ enum class State : uint8_t {
   PARK_LOWER,    // Z bis zur kalibrierten, mechanisch entlasteten Position.
   PARK_SETTLE,   // Magnet sicher loesen, dann Motorstrom abschalten.
   STANDBY,       // Motoren aus, Kugeln an, Startknopf blinkt; Start referenziert.
-  MANUAL,        // Begrenzte Joystick-Jogbewegungen und Standby-Ueberwachung.
+  MANUAL,        // Kontinuierliche Joystickfahrt und Standby-Ueberwachung.
   MAGNET_SETTLE, // Magnet anziehen lassen, bevor gehoben wird.
   LIFT,          // Haube heben und deren beide PWM-Lichter einschalten.
   SHOW,          // Haube oben fuer die konfigurierte Zeit zeigen.

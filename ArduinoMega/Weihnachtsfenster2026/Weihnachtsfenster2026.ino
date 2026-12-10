@@ -48,6 +48,11 @@ bool xReferenced = false;
 bool zReferenced = false;
 bool magnetOn = false;
 bool joystickReleased = false;
+// Laufende Joystickfahrt je Achse: -1, 0 oder +1.
+int8_t jogX = 0;
+int8_t jogZ = 0;
+// Haube, die im LED-Test gerade leuchtet.
+uint8_t ledTestHood = 0;
 // Beim Einschalten wird nach dem Referenzieren geparkt statt freigegeben.
 bool bootSequence = false;
 #if CRANE_SERIAL_OUTPUT
@@ -183,8 +188,6 @@ bool configurationValid() {
       Z_MIN <= 0 || Z_MAX <= Z_MIN || Z_LIFT < Z_MIN ||
       Z_LIFT >= Z_FREE_LIMIT || Z_FREE_LIMIT >= Z_MAX ||
       PLATE_X_TOLERANCE <= 0 || PICKUP_Z_TOLERANCE <= 0 ||
-      X_JOG_STEPS <= 0 || Z_JOG_STEPS <= 0 ||
-      X_JOG_STEPS > X_MAX - X_MIN || Z_JOG_STEPS > Z_FREE_LIMIT - Z_MIN ||
       RELEASE_LIFT <= PICKUP_Z_TOLERANCE || LIGHT_LIFT_THRESHOLD <= 0 ||
       X_HOME_BACKOFF < X_MIN || X_HOME_BACKOFF > X_MAX || Z_HOME_BACKOFF <= 0 ||
       Z_HOME_BACKOFF >= Z_FREE_LIMIT || X_HOME_MAX_TRAVEL <= X_MAX ||
@@ -286,16 +289,39 @@ void beginParking(uint32_t now) {
 // Bewegung losgelassen werden.
 void enterManual(uint32_t now) {
   joystickReleased = false;
+  jogX = 0;
+  jogZ = 0;
   enter(State::MANUAL, now);
 }
 
+// Solange eine Joysticktaste gehalten wird, faehrt die Achse ohne Unterbruch
+// bis zur Weggrenze; beim Loslassen bremst sie mit der normalen Rampe ab.
 // Unterhalb der freien Tiefengrenze darf nur im X-Bereich einer Haube weiter
 // abgesenkt werden. Im kalibrierten X-/Z-Greifbereich beginnt die Automatik.
 void runManual(uint32_t now) {
   if (noJoystick()) {
     joystickReleased = true;
   }
-  if (!atRest()) {
+  const int8_t xDirection =
+      joystickReleased ? rightButton.held() - leftButton.held() : 0;
+  const int8_t zDirection =
+      joystickReleased ? downButton.held() - upButton.held() : 0;
+
+  // Laufende Fahrt beenden, wenn losgelassen, umgelenkt oder Ziel erreicht.
+  if (jogZ != 0 && (zDirection != jogZ || zAxis.arrived())) {
+    if (!zAxis.arrived()) {
+      zAxis.decelerate(now);
+    }
+    jogZ = 0;
+  }
+  if (jogX != 0 &&
+      (zDirection != 0 || xDirection != jogX || xAxis.arrived())) {
+    if (!xAxis.arrived()) {
+      xAxis.decelerate(now);
+    }
+    jogX = 0;
+  }
+  if (jogX != 0 || jogZ != 0 || !atRest()) {
     return;
   }
   if (now - lastInputAt >= STANDBY_TIMEOUT_MS) {
@@ -310,28 +336,26 @@ void runManual(uint32_t now) {
     enter(State::MAGNET_SETTLE, now);
     return;
   }
-  if (!joystickReleased) {
-    return;
-  }
 
-  const int8_t xDirection = rightButton.held() - leftButton.held();
-  const int8_t zDirection = downButton.held() - upButton.held();
-  // Eine Achse pro Jog-Segment; Vertikal hat Vorrang.
+  // Eine Achse pro Fahrt; Vertikal hat Vorrang.
   if (zDirection < 0 && zAxis.position > Z_MIN) {
-    moveZ(max(Z_MIN, zAxis.position - Z_JOG_STEPS), now);
-  } else if (zDirection > 0 && zAxis.position < Z_FREE_LIMIT) {
-    moveZ(min(Z_FREE_LIMIT, zAxis.position + Z_JOG_STEPS), now);
-  } else if (zDirection > 0 && zAxis.position >= Z_FREE_LIMIT &&
-             xDirection == 0) {
-    if (hood >= 0 && zAxis.position < HOODS[hood].bottomZ) {
+    jogZ = -1;
+    moveZ(Z_MIN, now);
+  } else if (zDirection > 0) {
+    // Ueber einer Haube bis zu deren Ablage, sonst bis zur freien Tiefe.
+    int32_t limit = Z_FREE_LIMIT;
+    if (hood >= 0 && xDirection == 0) {
       activeHood = static_cast<uint8_t>(hood);
-      moveZ(min(HOODS[hood].bottomZ, zAxis.position + Z_JOG_STEPS), now);
+      limit = HOODS[hood].bottomZ;
     }
-  } else if (zDirection == 0 && xDirection != 0 &&
-             zAxis.position <= Z_FREE_LIMIT) {
-    const int32_t target =
-        constrain(xAxis.position + xDirection * X_JOG_STEPS, X_MIN, X_MAX);
+    if (zAxis.position < limit) {
+      jogZ = 1;
+      moveZ(limit, now);
+    }
+  } else if (xDirection != 0 && zAxis.position <= Z_FREE_LIMIT) {
+    const int32_t target = xDirection > 0 ? X_MAX : X_MIN;
     if (target != xAxis.position) {
+      jogX = xDirection;
       moveX(target, now);
     }
   }
@@ -480,18 +504,23 @@ bool checkSafety(uint32_t now) {
 // Wartezeiten laufen parallel im TMC beziehungsweise ueber millis().
 void runState(uint32_t now) {
   switch (state) {
-  // Einschalttest: Hintergrund, danach alle Hauben; anschliessend nullen.
+  // Einschalttest: Hintergrund, danach jede Haube einzeln; anschliessend nullen.
   case State::LED_TEST_BACKGROUND:
     if (now - stateAt >= LED_TEST_BACKGROUND_MS) {
       setBackground(0);
-      for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
-        lights(i, true);
-      }
+      ledTestHood = 0;
+      lights(ledTestHood, true);
       enter(State::LED_TEST_HOODS, now);
     }
     break;
   case State::LED_TEST_HOODS:
     if (now - stateAt >= LED_TEST_HOODS_MS) {
+      lights(ledTestHood, false);
+      if (++ledTestHood < HOOD_COUNT) {
+        lights(ledTestHood, true);
+        enter(State::LED_TEST_HOODS, now);
+        break;
+      }
       allLightsOff();
       bootSequence = true;
       beginWake(now);
@@ -672,7 +701,7 @@ void runState(uint32_t now) {
       beginWake(now);
     }
     break;
-  // Manuelle Joysticksteuerung wartet auf abgeschlossene Jog-Segmente.
+  // Manuelle Joysticksteuerung: kontinuierliche Fahrt, solange gehalten.
   case State::MANUAL:
     runManual(now);
     break;

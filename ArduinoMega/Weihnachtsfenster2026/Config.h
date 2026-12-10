@@ -17,7 +17,7 @@ constexpr uint16_t X_CURRENT_MA = 500; // RMS
 constexpr uint16_t Z_CURRENT_MA = 600;
 constexpr uint16_t MOTOR_FULL_STEPS_PER_REV = 200;
 constexpr uint16_t MICROSTEPS = 256;
-constexpr bool X_REVERSE = true;
+constexpr bool X_REVERSE = false; // X=0 links: Referenzfahrt (negativ) faehrt nach links.
 constexpr bool Z_REVERSE = true;
 
 // Naeherungswerte der Mechanik. Fuer X wird der 20-mm-Antrieb als Riemenscheibe
@@ -74,10 +74,10 @@ constexpr uint8_t HOOD_COUNT = 4;
 // X-Mitten und Ablagepositionen sind Beispiele in Millimetern; auf der Anlage
 // messen und anpassen. Pins und Helligkeiten ebenfalls pruefen.
 constexpr Hood HOODS[HOOD_COUNT] = {
-    {stepsForMm(160, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 2, 7, 200, 200},
-    {stepsForMm(485, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 5, 5, 200, 200},
-    {stepsForMm(815, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 6, 8, 200, 200},
-    {stepsForMm(1140, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 3, 4, 200, 200}};
+    {stepsForMm(160, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 2, 7, 255, 255},
+    {stepsForMm(485, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 5, 5, 255, 255},
+    {stepsForMm(815, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 6, 8, 255, 255},
+    {stepsForMm(1140, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 3, 4, 255, 255}};
 constexpr uint8_t PARK_HOOD = 0;
 
 // Kalibrierte Achskoordinaten: X=0 am linken Taster; Z=0 am oberen
@@ -95,8 +95,6 @@ constexpr int32_t PLATE_X_TOLERANCE = stepsForMm(10, X_STEPS_PER_MM);
 constexpr int32_t PICKUP_Z_TOLERANCE = stepsForMm(5, Z_STEPS_PER_MM);
 constexpr int32_t RELEASE_LIFT = stepsForMm(30, Z_STEPS_PER_MM);
 constexpr int32_t LIGHT_LIFT_THRESHOLD = stepsForMm(5, Z_STEPS_PER_MM);
-constexpr int32_t X_JOG_STEPS = stepsForMm(5, X_STEPS_PER_MM); // 5 mm je X-Tastenschritt.
-constexpr int32_t Z_JOG_STEPS = stepsForMm(5, Z_STEPS_PER_MM); // 5 mm je Z-Tastenschritt.
 
 // Freifahrwege nach einem Tastkontakt begrenzen die Suchfahrt und vermeiden
 // wiederholtes Anfahren des Endanschlags.
@@ -127,9 +125,10 @@ constexpr uint32_t HOME_SWITCH_DEBOUNCE_MS = 100;
 constexpr uint32_t MAGNET_SETTLE_MS = 300;
 constexpr uint32_t MAGNET_RELEASE_MS = 300;
 constexpr uint32_t SHOW_TIME_MS = 5000;
-// LED-Test beim Einschalten: erst Hintergrund, danach alle Hauben.
+// LED-Test beim Einschalten: erst Hintergrund, danach jede Haube einzeln
+// nacheinander mit beiden Kanaelen.
 constexpr uint32_t LED_TEST_BACKGROUND_MS = 1000;
-constexpr uint32_t LED_TEST_HOODS_MS = 2000;
+constexpr uint32_t LED_TEST_HOODS_MS = 2000; // Je Haube.
 // Inaktivitaet bezieht sich auf Startknopf und Joystick, nicht auf Motorbewegung.
 constexpr uint32_t STANDBY_TIMEOUT_MS = 180000;
 constexpr uint32_t STANDBY_BLINK_MS = 500;
