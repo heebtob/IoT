@@ -3,7 +3,8 @@
 #include <TMCStepper.h>
 
 // Kapselt einen TMC5160 im internen Rampengenerator-Modus. Der Treiber erzeugt
-// die Motorbewegung selbst; der Mega fragt Position, Geschwindigkeit und Status ab.
+// die Motorbewegung selbst; der Mega fragt Position, Geschwindigkeit und Status
+// ab.
 class Axis {
 public:
   TMC5160Stepper driver;
@@ -12,30 +13,30 @@ public:
   int32_t position = 0;
   int32_t velocity = 0;
   int32_t target = 0;
-  uint32_t rampStatus = 0;
   uint32_t commandAt = 0;
   bool moving = false;
   bool velocityMode = false;
 
-  Axis(uint8_t cs, float rsense) : driver(cs, rsense) {
-  }
+  Axis(uint8_t cs, float rsense) : driver(cs, rsense) {}
 
   // Bereitet Chopper, Strom und interne Rampe vor. Der Chopper bleibt aus,
   // bis enable(true) den Leistungsteil einschaltet.
   void begin(uint16_t current, bool reverse, float hold) {
     driver.begin();
-    driver.RAMPMODE(3);
+    driver.VMAX(0);
+    driver.RAMPMODE(1);
     driver.toff(0);
-    driver.GSTAT(7); // Nur beim Start: Power-on-Reset und alte Fehler quittieren.
+    driver.GSTAT(
+        7); // Nur beim Start: Power-on-Reset und alte Fehler quittieren.
     driver.GCONF(0);
     driver.shaft(reverse);
-    driver.en_pwm_mode(false); // SpreadCycle fuer StallGuard.
+    driver.en_pwm_mode(false); // SpreadCycle fuer die Motoransteuerung.
     driver.microsteps(Config::MICROSTEPS);
     driver.rms_current(current, hold);
     driver.blank_time(24);
     driver.hysteresis_start(4);
     driver.hysteresis_end(2);
-    driver.semin(0); // Kein CoolStep waehrend Referenzfahrt.
+    driver.semin(0); // CoolStep deaktivieren.
     driver.SW_MODE(0);
     driver.VSTART(0);
     driver.VSTOP(10);
@@ -52,17 +53,12 @@ public:
   }
 
   // TMC toff=0 deaktiviert die Motorphasen; ein positiver Wert aktiviert sie.
-  void enable(bool enabled) {
-    driver.toff(enabled ? 4 : 0);
-  }
+  void enable(bool enabled) { driver.toff(enabled ? 4 : 0); }
 
-  // Liest Positionswerte und konsumiert RAMP_STAT genau einmal, weil das
-  // Stall-Ereignisbit beim Lesen geloescht wird.
+  // Liest Position und Geschwindigkeit vom Treiber.
   void sample() {
     position = driver.XACTUAL();
     velocity = driver.VACTUAL();
-    // RAMP_STAT ist read-to-clear: genau einmal lesen und Stall-Ereignis speichern.
-    rampStatus = driver.RAMP_STAT();
   }
 
   // Eine Achse gilt erst als angekommen, wenn Position und Geschwindigkeit
@@ -82,25 +78,6 @@ public:
     driver.RAMPMODE(0);
   }
 
-  // Bremst eine laufende Positionierfahrt mit der normalen Rampe ab. Das neue
-  // Ziel liegt hinter dem Bremsweg v^2 / (256 * AMAX) plus einem Regelzyklus
-  // Reserve und bleibt innerhalb [lowest, highest].
-  void decelerate(int32_t lowest, int32_t highest, uint32_t now) {
-    const int32_t speed = abs(velocity);
-    const int32_t brake = static_cast<int32_t>(static_cast<int64_t>(speed) * speed /
-                                               (256L * Config::ACCELERATION)) +
-                          speed / 64 + 1;
-    int32_t stop = position;
-    if (velocity > 0) {
-      stop += brake;
-    } else if (velocity < 0) {
-      stop -= brake;
-    }
-    target = constrain(stop, lowest, highest);
-    commandAt = now;
-    driver.XTARGET(target);
-  }
-
   // Konstantfahrt in negativer Richtung, nur fuer die begrenzte Referenzsuche.
   void seekNegative(uint32_t speed, uint32_t now) {
     commandAt = now;
@@ -110,15 +87,14 @@ public:
     driver.RAMPMODE(2);
   }
 
-  // Stoppt die Rampe und haelt die aktuelle Position. Den Motorstrom nicht
-  // abschalten, solange die vertikale Last noch haengt.
+  // Bremst mit der eingestellten Rampe bis zum Stillstand. Modus 3 wuerde
+  // dagegen die aktuelle Geschwindigkeit beibehalten. Motorstrom beibehalten.
   void freeze() {
-    driver.RAMPMODE(3); // Sofort halten; Strom nicht abschalten, Z koennte absinken.
     driver.VMAX(0);
+    driver.RAMPMODE(velocity < 0 ? 2 : 1);
     moving = false;
     velocityMode = false;
     target = position;
-    driver.XTARGET(target);
   }
 
   // Setzt die Treiberkoordinate nach erkanntem Referenzpunkt auf null.
@@ -135,8 +111,8 @@ public:
 // stabilen Zustand und ein waehrend der Entprellung gehaltenes Signal.
 class Button {
 public:
-  explicit Button(uint8_t pin) : pin_(pin) {
-  }
+  explicit Button(uint8_t pin, uint32_t debounceMs = Config::DEBOUNCE_MS)
+      : pin_(pin), debounceMs_(debounceMs) {}
   void begin(uint32_t now) {
     pinMode(pin_, INPUT_PULLUP);
     raw_ = digitalRead(pin_) == LOW;
@@ -151,23 +127,23 @@ public:
       raw_ = value;
       changedAt_ = now;
     }
-    if (raw_ != down_ && now - changedAt_ >= Config::DEBOUNCE_MS) {
+    if (raw_ != down_ && now - changedAt_ >= debounceMs_) {
       down_ = raw_;
       pressed_ = down_;
     }
   }
-  bool down() const {
-    return down_;
+  // Auch nach dem Einschalten muss der Eingang erst unveraendert bleiben.
+  bool stable(uint32_t now) const {
+    return raw_ == down_ && now - changedAt_ >= debounceMs_;
   }
-  bool held() const {
-    return down_ && raw_;
-  }
-  bool pressed() const {
-    return pressed_;
-  }
+
+  bool down() const { return down_; }
+  bool held() const { return down_ && raw_; }
+  bool pressed() const { return pressed_; }
 
 private:
   uint8_t pin_;
+  uint32_t debounceMs_;
   bool raw_ = false;
   bool down_ = false;
   bool pressed_ = false;
@@ -175,30 +151,35 @@ private:
 };
 
 enum class State : uint8_t {
-  LOCKED,              // Konfiguration nicht bestaetigt: keine Bewegung.
-  HOME_Z_RELEASE,      // Einen beim Einschalten gedrueckten Z-Taster freifahren.
-  HOME_Z_FAST,         // Obere Z-Referenz schnell suchen.
-  HOME_Z_FAST_CONTACT, // Kontakt entprellen und Z auf null setzen.
+  LOCKED,           // Konfiguration nicht bestaetigt: keine Bewegung.
+  LED_TEST_BACKGROUND, // Einschalttest: Hintergrund kurz einschalten.
+  LED_TEST_HOODS,      // Einschalttest: alle Haubenlichter kurz einschalten.
+  HOME_SWITCH_INIT, // Vor dem Referenzieren beide Taster stabil einlesen.
+  HOME_Z_RELEASE,   // Einen beim Start gedrueckten Z-Taster freifahren.
+  HOME_Z_FAST,      // Obere Z-Referenz schnell suchen.
+  HOME_Z_FAST_CONTACT, // Stillstand abwarten und Z auf null setzen.
   HOME_Z_BACKOFF,      // Z-Taster freifahren.
   HOME_Z_SLOW,         // Referenzpunkt langsam und wiederholbar anfahren.
-  HOME_Z_SLOW_CONTACT, // Zweiten Kontakt entprellen und als Nullpunkt speichern.
+  HOME_Z_SLOW_CONTACT, // Stillstand abwarten und Nullpunkt speichern.
   HOME_Z_CLEAR,        // Z anheben, bevor die X-Referenzfahrt beginnt.
-  HOME_X_SEEK,         // Linken X-Anschlag mit StallGuard suchen.
-  HOME_X_BACKOFF,      // X-Anschlag freifahren.
+  HOME_X_RELEASE, // Einen beim Start gedrueckten X-Taster freifahren.
+  HOME_X_FAST,    // X-Taster schnell suchen.
+  HOME_X_FAST_CONTACT, // Nach dem ersten Kontakt Stillstand abwarten.
+  HOME_X_BACKOFF,      // X-Taster freifahren.
+  HOME_X_SLOW,         // X-Taster langsam erneut suchen.
+  HOME_X_SLOW_CONTACT, // Nach dem zweiten Kontakt X nullen.
+  HOME_X_CLEAR,        // X-Taster nach dem Nullpunkt freifahren.
   PARK_RAISE,          // Erst anheben, damit die seitliche Fahrt frei ist.
   PARK_ALIGN,          // X ueber der konfigurierten Parkhaube ausrichten.
-  PARK_LOWER,          // Z bis zur kalibrierten, mechanisch entlasteten Position.
-  PARK_SETTLE,         // Magnet sicher loesen, dann Motorstrom abschalten.
-  STANDBY,             // Motoren aus, Schneekugeln an; Starttaster weckt den Kran.
-  WAKE_RAISE,          // Motoren aktivieren und Haken vor Joystickfreigabe anheben.
-  MANUAL,              // Kontinuierliche Joystickfahrt und Standby-Ueberwachung.
-  PICK_ALIGN,          // X exakt auf die erkannte Eisenplatte ausrichten.
-  PICK_LOWER,          // Nur ueber der Platte automatisch ganz absenken.
-  MAGNET_SETTLE,       // Magnet anziehen lassen, bevor gehoben wird.
-  LIFT,                // Haube heben und deren beide PWM-Lichter einschalten.
-  SHOW,                // Haube oben fuer die konfigurierte Zeit zeigen.
-  LOWER,               // Haube auf dieselbe Eisenplatte zuruecksetzen.
-  RELEASE,             // Magnet loesen und auf den Abwurf warten.
-  CLEAR,               // Haken von der Platte abheben.
-  FAULT                // Bewegung einfrieren und Last/Motorstrom beibehalten.
+  PARK_LOWER,    // Z bis zur kalibrierten, mechanisch entlasteten Position.
+  PARK_SETTLE,   // Magnet sicher loesen, dann Motorstrom abschalten.
+  STANDBY,       // Motoren aus, Kugeln an, Startknopf blinkt; Start referenziert.
+  MANUAL,        // Begrenzte Joystick-Jogbewegungen und Standby-Ueberwachung.
+  MAGNET_SETTLE, // Magnet anziehen lassen, bevor gehoben wird.
+  LIFT,          // Haube heben und deren beide PWM-Lichter einschalten.
+  SHOW,          // Haube oben fuer die konfigurierte Zeit zeigen.
+  LOWER,         // Haube auf dieselbe Eisenplatte zuruecksetzen.
+  RELEASE,       // Magnet loesen und auf den Abwurf warten.
+  CLEAR,         // Haken von der Platte abheben.
+  FAULT          // Bewegung einfrieren und Last/Motorstrom beibehalten.
 };

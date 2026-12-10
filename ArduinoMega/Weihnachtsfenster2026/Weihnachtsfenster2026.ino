@@ -7,56 +7,65 @@
 #define CRANE_SERIAL_PRINT(value) Serial.print(value)
 #define CRANE_SERIAL_PRINTLN(value) Serial.println(value)
 #else
-#define CRANE_SERIAL_BEGIN(baud)                                                                   \
-  do {                                                                                             \
+#define CRANE_SERIAL_BEGIN(baud)                                               \
+  do {                                                                         \
   } while (0)
-#define CRANE_SERIAL_PRINT(value)                                                                  \
-  do {                                                                                             \
+#define CRANE_SERIAL_PRINT(value)                                              \
+  do {                                                                         \
   } while (0)
-#define CRANE_SERIAL_PRINTLN(value)                                                                \
-  do {                                                                                             \
+#define CRANE_SERIAL_PRINTLN(value)                                            \
+  do {                                                                         \
   } while (0)
 #endif
 
 using namespace Config;
 
-// Beide Achsen nutzen die SPI-Chip-Select-Pins; STEP/DIR werden nicht verwendet.
+// Beide Achsen nutzen die SPI-Chip-Select-Pins; STEP/DIR werden nicht
+// verwendet.
 Axis xAxis(X_CS, X_RSENSE_OHM);
 Axis zAxis(Z_CS, Z_RSENSE_OHM);
 
-// Joystick, Start und Z-Referenztaster sind gegen GND geschaltet.
+// Joystick, Start und beide Referenztaster sind Schliesser gegen GND.
 Button startButton(START_BUTTON);
 Button upButton(JOYSTICK_UP);
 Button downButton(JOYSTICK_DOWN);
 Button leftButton(JOYSTICK_LEFT);
 Button rightButton(JOYSTICK_RIGHT);
-Button homeButton(Z_HOME_SWITCH);
+Button homeButton(Z_HOME_SWITCH, HOME_SWITCH_DEBOUNCE_MS);
+Button xHomeButton(X_HOME_SWITCH, HOME_SWITCH_DEBOUNCE_MS);
 
 // Alle Zeitstempel werden per millis()-Differenz verglichen, damit der
 // Zustandsautomat auch nach dem Ueberlauf des 32-Bit-Zaehlers weiterlaeuft.
 State state = State::LOCKED;
 uint32_t stateAt = 0;
-uint32_t lastMovementAt = 0;
+uint32_t lastInputAt = 0;
 uint32_t lastControlAt = 0;
 uint32_t lastHealthAt = 0;
+uint32_t homeSeekStartedAt = 0;
 int32_t homeStartPosition = 0;
 uint8_t activeHood = PARK_HOOD;
 bool xReferenced = false;
 bool zReferenced = false;
-bool stallArmed = false;
 bool magnetOn = false;
 bool joystickReleased = false;
-bool contactStable = false;
-int8_t jogX = 0; // Laufende Joystickfahrt: -1, 0 oder +1.
-int8_t jogZ = 0;
-uint32_t contactAt = 0;
+// Beim Einschalten wird nach dem Referenzieren geparkt statt freigegeben.
+bool bootSequence = false;
+#if CRANE_SERIAL_OUTPUT
+bool axesInitialized = false;
+#endif
+uint32_t backgroundFadeAt = 0;
+uint8_t backgroundLevel = 0;
+uint8_t backgroundFadeFrom = 0;
+uint8_t backgroundTarget = 0;
 
-// Relaispolaritaet zentral umsetzen, damit Ein- und Ausschalten konsistent sind.
+// Relaispolaritaet zentral umsetzen, damit Ein- und Ausschalten konsistent
+// sind.
 void relay(uint8_t pin, bool on) {
   digitalWrite(pin, on ? RELAY_ON : (RELAY_ON == HIGH ? LOW : HIGH));
 }
 
-// Magnetstatus wird separat gespeichert, damit Fehler ihn nicht versehentlich loesen.
+// Magnetstatus wird separat gespeichert, damit Fehler ihn nicht versehentlich
+// loesen.
 void magnet(bool on) {
   magnetOn = on;
   relay(MAGNET_RELAY, on);
@@ -65,7 +74,10 @@ void magnet(bool on) {
 // Schaltet beide PWM-Kanaele genau einer Haube gleichzeitig.
 void lights(uint8_t hood, bool on) {
   analogWrite(HOODS[hood].lightA, on ? HOODS[hood].brightnessA : 0);
-  analogWrite(HOODS[hood].lightB, on ? HOODS[hood].brightnessB : 0);
+  // Gleicher Pin bedeutet ein gemeinsamer Kanal mit brightnessA.
+  if (HOODS[hood].lightB != HOODS[hood].lightA) {
+    analogWrite(HOODS[hood].lightB, on ? HOODS[hood].brightnessB : 0);
+  }
 }
 
 // Sicherheitsabschaltung fuer alle Haubenbeleuchtungen.
@@ -75,13 +87,76 @@ void allLightsOff() {
   }
 }
 
+// Hintergrundhelligkeit nicht blockierend und ueber millis()-Ueberlauf hinweg
+// interpolieren. Ein neues Ziel beginnt beim aktuell angezeigten Wert.
+void updateBackground(uint32_t now) {
+  const uint32_t elapsed = now - backgroundFadeAt;
+  if (elapsed >= BACKGROUND_FADE_MS) {
+    backgroundLevel = backgroundTarget;
+  } else {
+    const int32_t difference =
+        static_cast<int32_t>(backgroundTarget) - backgroundFadeFrom;
+    backgroundLevel =
+        backgroundFadeFrom + difference * static_cast<int32_t>(elapsed) /
+                                 static_cast<int32_t>(BACKGROUND_FADE_MS);
+  }
+  analogWrite(BACKGROUND_LED, backgroundLevel);
+}
+
+void fadeBackground(uint8_t target, uint32_t now) {
+  updateBackground(now);
+  backgroundFadeFrom = backgroundLevel;
+  backgroundTarget = target;
+  backgroundFadeAt = now;
+}
+
+// Hintergrund ohne Fade sofort auf einen Wert setzen.
+void setBackground(uint8_t level) {
+  backgroundLevel = level;
+  backgroundFadeFrom = level;
+  backgroundTarget = level;
+  analogWrite(BACKGROUND_LED, level);
+}
+
 // Zustandswechsel und Zeitmessung zentralisieren. Bei aktivierter serieller
 // Diagnose wird der numerische Wert aus der State-Aufzaehlung ausgegeben.
 void enter(State next, uint32_t now) {
   state = next;
   stateAt = now;
+  if (next == State::LIFT) {
+    fadeBackground(0, now);
+  } else if (next == State::MANUAL || next == State::RELEASE) {
+    fadeBackground(BACKGROUND_BRIGHTNESS, now);
+  } else if (next == State::STANDBY) {
+    setBackground(0);
+  }
   CRANE_SERIAL_PRINT(F("Zustand: "));
   CRANE_SERIAL_PRINTLN(static_cast<uint8_t>(state));
+}
+
+// Standby nach dem Einschalt-Homing oder nach dem Parken auf der ersten Haube.
+// Die naechste Bewegung erfolgt erst nach dem Startknopf.
+void enterStandby(uint32_t now) {
+  xAxis.enable(false);
+  zAxis.enable(false);
+  magnet(false);
+  allLightsOff();
+  xReferenced = false;
+  zReferenced = false;
+  relay(SNOWGLOBE_RELAY, true);
+  enter(State::STANDBY, now);
+  digitalWrite(STANDBY_LED, HIGH);
+}
+
+void updateStandbyLed(uint32_t now) {
+  if (state == State::STANDBY) {
+    digitalWrite(STANDBY_LED,
+                 ((now - stateAt) / STANDBY_BLINK_MS) % 2 == 0 ? HIGH : LOW);
+  } else if (state == State::LOCKED || state == State::FAULT) {
+    digitalWrite(STANDBY_LED, ((now - stateAt) / 250) % 2 == 0 ? HIGH : LOW);
+  } else {
+    digitalWrite(STANDBY_LED, LOW);
+  }
 }
 
 // Ein Fehler stoppt Bewegungen, behaelt aber Magnet und Haltestrom bei.
@@ -104,24 +179,31 @@ void fault(const __FlashStringHelper *reason, uint32_t now) {
 bool configurationValid() {
   if (X_RSENSE_OHM <= 0 || Z_RSENSE_OHM <= 0 || X_DRIVE_DIAMETER_MM <= 0 ||
       Z_MOTOR_GEAR_DIAMETER_MM <= 0 || Z_DRUM_GEAR_DIAMETER_MM <= 0 ||
-      Z_CABLE_DRUM_DIAMETER_MM <= 0 || X_MIN <= 0 || X_MAX <= X_MIN || Z_MIN <= 0 ||
-      Z_MAX <= Z_MIN || Z_LIFT < Z_MIN || Z_LIFT >= Z_FREE_LIMIT || Z_FREE_LIMIT >= Z_MAX ||
-      PLATE_X_TOLERANCE <= 0 || RELEASE_LIFT <= 0 ||
-      LIGHT_LIFT_THRESHOLD <= 0 || X_HOME_BACKOFF < X_MIN || X_HOME_BACKOFF > X_MAX ||
-      Z_HOME_BACKOFF <= 0 || Z_HOME_BACKOFF >= Z_FREE_LIMIT || X_HOME_MAX_TRAVEL <= X_MAX ||
-      Z_HOME_MAX_TRAVEL <= Z_MAX || X_VMAX == 0 || Z_VMAX == 0 || X_VMAX > 0x7FFFFF ||
-      Z_VMAX > 0x7FFFFF || X_HOME_VMAX == 0 || X_HOME_VMAX > 0x7FFFFF || Z_HOME_VMAX == 0 ||
-      Z_HOME_VMAX > 0x7FFFFF || Z_HOME_SLOW_VMAX == 0 || Z_HOME_SLOW_VMAX > Z_HOME_VMAX ||
-      ACCELERATION == 0 || X_STALL_THRESHOLD < -64 || X_STALL_THRESHOLD > 63 ||
-      X_STALL_TCOOLTHRS == 0 || X_STALL_TCOOLTHRS > 0xFFFFF || HOME_TIMEOUT_MS <= X_STALL_ARM_MS ||
-      MOVE_TIMEOUT_MS == 0) {
+      Z_CABLE_DRUM_DIAMETER_MM <= 0 || X_MIN <= 0 || X_MAX <= X_MIN ||
+      Z_MIN <= 0 || Z_MAX <= Z_MIN || Z_LIFT < Z_MIN ||
+      Z_LIFT >= Z_FREE_LIMIT || Z_FREE_LIMIT >= Z_MAX ||
+      PLATE_X_TOLERANCE <= 0 || PICKUP_Z_TOLERANCE <= 0 ||
+      X_JOG_STEPS <= 0 || Z_JOG_STEPS <= 0 ||
+      X_JOG_STEPS > X_MAX - X_MIN || Z_JOG_STEPS > Z_FREE_LIMIT - Z_MIN ||
+      RELEASE_LIFT <= PICKUP_Z_TOLERANCE || LIGHT_LIFT_THRESHOLD <= 0 ||
+      X_HOME_BACKOFF < X_MIN || X_HOME_BACKOFF > X_MAX || Z_HOME_BACKOFF <= 0 ||
+      Z_HOME_BACKOFF >= Z_FREE_LIMIT || X_HOME_MAX_TRAVEL <= X_MAX ||
+      Z_HOME_MAX_TRAVEL <= Z_MAX || X_VMAX == 0 || Z_VMAX == 0 ||
+      X_VMAX > 0x7FFFFF || Z_VMAX > 0x7FFFFF || X_HOME_VMAX == 0 ||
+      X_HOME_VMAX > 0x7FFFFF || Z_HOME_VMAX == 0 || Z_HOME_VMAX > 0x7FFFFF ||
+      X_HOME_SLOW_VMAX == 0 || X_HOME_SLOW_VMAX > X_HOME_VMAX ||
+      Z_HOME_SLOW_VMAX == 0 || Z_HOME_SLOW_VMAX > Z_HOME_VMAX ||
+      ACCELERATION == 0 || HOME_TIMEOUT_MS == 0 ||
+      Z_HOME_FAST_TIMEOUT_MS == 0 || MOVE_TIMEOUT_MS == 0 ||
+      BACKGROUND_FADE_MS == 0 || HOME_SWITCH_DEBOUNCE_MS == 0) {
     return false;
   }
 
   for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
     const Hood &h = HOODS[i];
     if (h.x < X_MIN + PLATE_X_TOLERANCE || h.x > X_MAX - PLATE_X_TOLERANCE ||
-        h.bottomZ <= Z_FREE_LIMIT || h.bottomZ > Z_MAX || h.bottomZ - RELEASE_LIFT < Z_MIN ||
+        h.bottomZ - PICKUP_Z_TOLERANCE <= Z_FREE_LIMIT || h.bottomZ > Z_MAX ||
+        h.bottomZ - RELEASE_LIFT < Z_MIN ||
         LIGHT_LIFT_THRESHOLD >= h.bottomZ - Z_LIFT) {
       return false;
     }
@@ -145,13 +227,12 @@ int8_t hoodAt(int32_t x) {
 
 // Nur wenn beide Achsen ihre Zielposition erreicht haben, darf ein Folgeschritt
 // der State-Machine beginnen.
-bool atRest() {
-  return xAxis.arrived() && zAxis.arrived();
-}
+bool atRest() { return xAxis.arrived() && zAxis.arrived(); }
 
-// Ein gehaltenes Joystick-Signal darf den automatischen Standby nicht verhindern.
+// Alle vier Joystickrichtungen muessen losgelassen sein.
 bool noJoystick() {
-  return !upButton.down() && !downButton.down() && !leftButton.down() && !rightButton.down();
+  return !upButton.down() && !downButton.down() && !leftButton.down() &&
+         !rightButton.down();
 }
 
 // Seitliches Verfahren ist nur bei freier Z-Hoehe und stehendem Z erlaubt.
@@ -164,11 +245,13 @@ void moveX(int32_t target, uint32_t now) {
   xAxis.moveTo(target, X_VMAX, now);
 }
 
-// Unterhalb der freien Fahrhoehe ist Z nur ueber der aktiven Haube freigegeben.
+// Unterhalb der freien Fahrhoehe ist Z nur im X-Bereich der aktiven Haube
+// und hoechstens bis zu deren kalibrierter Ablageposition freigegeben.
 void moveZ(int32_t target, uint32_t now) {
   if (target < Z_MIN || target > Z_MAX ||
-      (target > Z_FREE_LIMIT && (!xAxis.arrived() || xAxis.position != HOODS[activeHood].x ||
-                                 target > HOODS[activeHood].bottomZ))) {
+      (target > Z_FREE_LIMIT &&
+       (!xAxis.arrived() || hoodAt(xAxis.position) != activeHood ||
+        target > HOODS[activeHood].bottomZ))) {
     fault(F("Z-Fahrt ausserhalb der Eisenplatte oder des Weges"), now);
     return;
   }
@@ -178,8 +261,18 @@ void moveZ(int32_t target, uint32_t now) {
 // Startet die schnelle oder langsame Suchfahrt und setzt deren Wegbegrenzung.
 void startZSeek(bool slow, uint32_t now) {
   homeStartPosition = zAxis.position;
+  homeSeekStartedAt = now;
   zAxis.seekNegative(slow ? Z_HOME_SLOW_VMAX : Z_HOME_VMAX, now);
   enter(slow ? State::HOME_Z_SLOW : State::HOME_Z_FAST, now);
+}
+
+// X faehrt wie Z zunaechst schnell und nach dem Freifahren langsam auf den
+// Taster.
+void startXSeek(bool slow, uint32_t now) {
+  homeStartPosition = xAxis.position;
+  homeSeekStartedAt = now;
+  xAxis.seekNegative(slow ? X_HOME_SLOW_VMAX : X_HOME_VMAX, now);
+  enter(slow ? State::HOME_X_SLOW : State::HOME_X_FAST, now);
 }
 
 // Ein automatischer Parkvorgang hebt immer zuerst an.
@@ -189,77 +282,56 @@ void beginParking(uint32_t now) {
   moveZ(Z_LIFT, now);
 }
 
-// Starttaster aktiviert erst die Achsen und hebt dann den Haken an.
-void beginWake(uint32_t now) {
-  relay(SNOWGLOBE_RELAY, false);
-  digitalWrite(STANDBY_LED, LOW);
-  xAxis.enable(true);
-  zAxis.enable(true);
-  joystickReleased = false;
-  enter(State::WAKE_RAISE, now);
-  moveZ(Z_LIFT, now);
-}
-
-// Nach automatischen Zyklen muss DOWN losgelassen werden, bevor ein neuer
-// Greifvorgang angenommen wird.
+// Nach automatischen Zyklen muss der Joystick vor der naechsten manuellen
+// Bewegung losgelassen werden.
 void enterManual(uint32_t now) {
-  lastMovementAt = now;
-  joystickReleased = false; // Kein sofortiger erneuter Griff bei gehaltenem DOWN.
-  jogX = 0;
-  jogZ = 0;
+  joystickReleased = false;
   enter(State::MANUAL, now);
 }
 
-// Solange eine Joysticktaste gehalten wird, faehrt die Achse kontinuierlich
-// bis zur Weggrenze; beim Loslassen bremst sie mit der normalen Rampe ab.
-// DOWN an der freien Tiefengrenze startet nur dann die Automatik, wenn X ueber
-// einer Eisenplatte ist.
+// Unterhalb der freien Tiefengrenze darf nur im X-Bereich einer Haube weiter
+// abgesenkt werden. Im kalibrierten X-/Z-Greifbereich beginnt die Automatik.
 void runManual(uint32_t now) {
   if (noJoystick()) {
     joystickReleased = true;
   }
-  const int8_t xDirection = joystickReleased ? rightButton.held() - leftButton.held() : 0;
-  const int8_t zDirection = joystickReleased ? downButton.held() - upButton.held() : 0;
-
-  // Laufende Jogfahrt beenden, wenn die Richtung wechselt oder das Ende erreicht ist.
-  if (jogZ != 0 && (zDirection != jogZ || zAxis.arrived())) {
-    if (!zAxis.arrived()) {
-      zAxis.decelerate(Z_MIN, Z_FREE_LIMIT, now);
-    }
-    jogZ = 0;
-  }
-  if (jogX != 0 && (zDirection != 0 || xDirection != jogX || xAxis.arrived())) {
-    if (!xAxis.arrived()) {
-      xAxis.decelerate(X_MIN, X_MAX, now);
-    }
-    jogX = 0;
-  }
-  if (jogX != 0 || jogZ != 0 || !atRest()) {
+  if (!atRest()) {
     return;
   }
-  if (now - lastMovementAt >= STANDBY_TIMEOUT_MS) {
+  if (now - lastInputAt >= STANDBY_TIMEOUT_MS) {
     beginParking(now);
     return;
   }
+  const int8_t hood = hoodAt(xAxis.position);
+  if (hood >= 0 && zAxis.position >= HOODS[hood].bottomZ - PICKUP_Z_TOLERANCE &&
+      zAxis.position <= HOODS[hood].bottomZ) {
+    activeHood = static_cast<uint8_t>(hood);
+    magnet(true);
+    enter(State::MAGNET_SETTLE, now);
+    return;
+  }
+  if (!joystickReleased) {
+    return;
+  }
 
-  // Eine Achse pro Jogfahrt; Vertikal hat Vorrang.
+  const int8_t xDirection = rightButton.held() - leftButton.held();
+  const int8_t zDirection = downButton.held() - upButton.held();
+  // Eine Achse pro Jog-Segment; Vertikal hat Vorrang.
   if (zDirection < 0 && zAxis.position > Z_MIN) {
-    jogZ = -1;
-    moveZ(Z_MIN, now);
+    moveZ(max(Z_MIN, zAxis.position - Z_JOG_STEPS), now);
   } else if (zDirection > 0 && zAxis.position < Z_FREE_LIMIT) {
-    jogZ = 1;
-    moveZ(Z_FREE_LIMIT, now);
-  } else if (zDirection > 0 && zAxis.position >= Z_FREE_LIMIT && xDirection == 0) {
-    const int8_t hood = hoodAt(xAxis.position);
-    if (hood >= 0 && zAxis.position == Z_FREE_LIMIT) {
+    moveZ(min(Z_FREE_LIMIT, zAxis.position + Z_JOG_STEPS), now);
+  } else if (zDirection > 0 && zAxis.position >= Z_FREE_LIMIT &&
+             xDirection == 0) {
+    if (hood >= 0 && zAxis.position < HOODS[hood].bottomZ) {
       activeHood = static_cast<uint8_t>(hood);
-      enter(State::PICK_ALIGN, now);
-      moveX(HOODS[activeHood].x, now);
+      moveZ(min(HOODS[hood].bottomZ, zAxis.position + Z_JOG_STEPS), now);
     }
-  } else if (zDirection == 0 && xDirection != 0 && zAxis.position <= Z_FREE_LIMIT) {
-    const int32_t target = xDirection > 0 ? X_MAX : X_MIN;
+  } else if (zDirection == 0 && xDirection != 0 &&
+             zAxis.position <= Z_FREE_LIMIT) {
+    const int32_t target =
+        constrain(xAxis.position + xDirection * X_JOG_STEPS, X_MIN, X_MAX);
     if (target != xAxis.position) {
-      jogX = xDirection;
       moveX(target, now);
     }
   }
@@ -267,7 +339,31 @@ void runManual(uint32_t now) {
 
 // Homing-Zustaende haben eigene Suchweg- und Gesamtzeitlimits.
 bool homingState() {
-  return state >= State::HOME_Z_RELEASE && state <= State::HOME_X_BACKOFF;
+  return state >= State::HOME_SWITCH_INIT && state <= State::HOME_X_CLEAR;
+}
+
+// Der Rohpegel wird nochmals geprueft, falls er sich seit update() aenderte.
+bool homeSwitchStable(Button &button, uint8_t pin, uint32_t now) {
+  return button.stable(now) && (digitalRead(pin) == LOW) == button.down();
+}
+
+// Erst ein mindestens 100 ms stabiler Kontakt loest die Bremsung und den
+// Fehler aus. Kurze Stoerimpulse beeinflussen die laufende Fahrt nicht.
+bool checkUnexpectedSwitches(uint32_t now) {
+  const bool monitorX = !homingState();
+  const bool monitorZ =
+      !homingState() || (zReferenced && state >= State::HOME_X_RELEASE);
+  if (monitorX && homeSwitchStable(xHomeButton, X_HOME_SWITCH, now) &&
+      xHomeButton.down()) {
+    fault(F("X-Endschalter im Normalbetrieb"), now);
+    return false;
+  }
+  if (monitorZ && homeSwitchStable(homeButton, Z_HOME_SWITCH, now) &&
+      homeButton.down()) {
+    fault(F("Z-Endschalter ausserhalb der Z-Referenzfahrt"), now);
+    return false;
+  }
+  return true;
 }
 
 // Prueft SPI-Verbindung, TMC5160-Kennung, SD_MODE, DRV_ENN und Treiberfehler.
@@ -284,6 +380,39 @@ bool driverHealthy(Axis &axis) {
   return (gstat & 7) == 0 && (status & ((0x3UL << 12) | (0xFUL << 25))) == 0;
 }
 
+// Stromlose Achsen koennen ihre Position verlieren. Deshalb wird bei jedem
+// Start aus Standby neu referenziert: erst Z freiheben, danach X suchen.
+void beginWake(uint32_t now) {
+  relay(SNOWGLOBE_RELAY, false);
+  digitalWrite(STANDBY_LED, LOW);
+  if (!CONFIGURATION_CONFIRMED || !configurationValid()) {
+    CRANE_SERIAL_PRINTLN(F("GESPERRT: Config.h kalibrieren und bestaetigen. "
+                           "Kein Ausschalt-Signal!"));
+    enter(State::LOCKED, now);
+    return;
+  }
+  xReferenced = false;
+  zReferenced = false;
+  joystickReleased = false;
+  xAxis.begin(X_CURRENT_MA, X_REVERSE, 0.5f);
+  zAxis.begin(Z_CURRENT_MA, Z_REVERSE, 1.0f);
+#if CRANE_SERIAL_OUTPUT
+  axesInitialized = true;
+#endif
+  if (!driverHealthy(xAxis) || !driverHealthy(zAxis)) {
+    fault(F("TMC5160 nicht bereit / SD_MODE nicht LOW"), now);
+    return;
+  }
+  xAxis.enable(true);
+  zAxis.enable(true);
+  lastInputAt = now;
+  lastHealthAt = now;
+  const uint32_t switchesInitAt = millis();
+  homeButton.begin(switchesInitAt);
+  xHomeButton.begin(switchesInitAt);
+  enter(State::HOME_SWITCH_INIT, switchesInitAt);
+}
+
 // Periodische Sicherheitspruefungen laufen unabhaengig von der aktiven Phase.
 // Positionsgrenzen gelten erst nach erfolgreicher Referenzierung.
 bool checkSafety(uint32_t now) {
@@ -294,40 +423,53 @@ bool checkSafety(uint32_t now) {
       return false;
     }
   }
-  if (zReferenced && state >= State::HOME_X_SEEK &&
-      (digitalRead(Z_HOME_SWITCH) == LOW || zAxis.position < Z_MIN || zAxis.position > Z_MAX)) {
-    fault(F("Z-Endschalter / Weggrenze nach Z-Referenzfahrt"), now);
+  if (zReferenced && state >= State::HOME_X_RELEASE &&
+      (zAxis.position < Z_MIN || zAxis.position > Z_MAX)) {
+    fault(F("Z-Weggrenze nach Z-Referenzfahrt"), now);
+    return false;
+  }
+  if (!homingState() && xReferenced && zReferenced &&
+      (xAxis.position < X_MIN || xAxis.position > X_MAX ||
+       zAxis.position < Z_MIN || zAxis.position > Z_MAX)) {
+    fault(F("Software-Weggrenze ueberschritten"), now);
+    return false;
+  }
+  if (!checkUnexpectedSwitches(now)) {
     return false;
   }
   if (homingState()) {
-    if (now - stateAt >= HOME_TIMEOUT_MS) {
+    const bool zSeeking =
+        state == State::HOME_Z_FAST || state == State::HOME_Z_FAST_CONTACT ||
+        state == State::HOME_Z_SLOW || state == State::HOME_Z_SLOW_CONTACT;
+    const bool xSeeking =
+        state == State::HOME_X_FAST || state == State::HOME_X_FAST_CONTACT ||
+        state == State::HOME_X_SLOW || state == State::HOME_X_SLOW_CONTACT;
+    const uint32_t timeout =
+        state == State::HOME_Z_FAST || state == State::HOME_Z_FAST_CONTACT
+            ? Z_HOME_FAST_TIMEOUT_MS
+            : HOME_TIMEOUT_MS;
+    const uint32_t startedAt =
+        zSeeking || xSeeking ? homeSeekStartedAt : stateAt;
+    if (now - startedAt >= timeout) {
       fault(F("Referenzfahrt Zeitlimit"), now);
       return false;
     }
-    if ((state == State::HOME_Z_FAST || state == State::HOME_Z_SLOW) &&
+    if (zSeeking &&
         abs(zAxis.position - homeStartPosition) > Z_HOME_MAX_TRAVEL) {
       fault(F("Z-Referenzfahrt Weglimit / Taster fehlt"), now);
       return false;
     }
-    if (state == State::HOME_X_SEEK &&
+    if (xSeeking &&
         abs(xAxis.position - homeStartPosition) > X_HOME_MAX_TRAVEL) {
-      fault(F("X-Referenzfahrt Weglimit / StallGuard fehlt"), now);
+      fault(F("X-Referenzfahrt Weglimit / Taster fehlt"), now);
       return false;
     }
   } else {
-    if ((xAxis.moving && !xAxis.arrived() && now - xAxis.commandAt >= MOVE_TIMEOUT_MS) ||
-        (zAxis.moving && !zAxis.arrived() && now - zAxis.commandAt >= MOVE_TIMEOUT_MS)) {
+    if ((xAxis.moving && !xAxis.arrived() &&
+         now - xAxis.commandAt >= MOVE_TIMEOUT_MS) ||
+        (zAxis.moving && !zAxis.arrived() &&
+         now - zAxis.commandAt >= MOVE_TIMEOUT_MS)) {
       fault(F("Bewegung Zeitlimit"), now);
-      return false;
-    }
-    if (xReferenced && zReferenced &&
-        (xAxis.position < X_MIN || xAxis.position > X_MAX || zAxis.position < Z_MIN ||
-         zAxis.position > Z_MAX)) {
-      fault(F("Software-Weggrenze ueberschritten"), now);
-      return false;
-    }
-    if (digitalRead(Z_HOME_SWITCH) == LOW) {
-      fault(F("Oberer Endschalter im Normalbetrieb"), now);
       return false;
     }
   }
@@ -338,34 +480,59 @@ bool checkSafety(uint32_t now) {
 // Wartezeiten laufen parallel im TMC beziehungsweise ueber millis().
 void runState(uint32_t now) {
   switch (state) {
+  // Einschalttest: Hintergrund, danach alle Hauben; anschliessend nullen.
+  case State::LED_TEST_BACKGROUND:
+    if (now - stateAt >= LED_TEST_BACKGROUND_MS) {
+      setBackground(0);
+      for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
+        lights(i, true);
+      }
+      enter(State::LED_TEST_HOODS, now);
+    }
+    break;
+  case State::LED_TEST_HOODS:
+    if (now - stateAt >= LED_TEST_HOODS_MS) {
+      allLightsOff();
+      bootSequence = true;
+      beginWake(now);
+    }
+    break;
+  case State::HOME_SWITCH_INIT:
+    if (homeSwitchStable(homeButton, Z_HOME_SWITCH, now) &&
+        homeSwitchStable(xHomeButton, X_HOME_SWITCH, now)) {
+      if (homeButton.down()) {
+        enter(State::HOME_Z_RELEASE, now);
+        zAxis.moveTo(zAxis.position + Z_HOME_BACKOFF, Z_HOME_VMAX, now);
+      } else {
+        startZSeek(false, now);
+      }
+    }
+    break;
   // Z wird erst schnell gesucht, dann freigefahren und langsam erneut
   // angefahren. Die zweite Flanke liefert den reproduzierbaren Nullpunkt.
   case State::HOME_Z_RELEASE:
-    if (zAxis.arrived()) {
-      if (digitalRead(Z_HOME_SWITCH) == LOW) {
+    if (zAxis.arrived() && homeSwitchStable(homeButton, Z_HOME_SWITCH, now)) {
+      if (homeButton.down()) {
         fault(F("Z-Taster loest nicht"), now);
-      } else if (!homeButton.down()) {
+      } else {
         startZSeek(false, now);
       }
     }
     break;
   case State::HOME_Z_FAST:
   case State::HOME_Z_SLOW:
-    if (digitalRead(Z_HOME_SWITCH) == LOW) {
+    if (homeSwitchStable(homeButton, Z_HOME_SWITCH, now) && homeButton.down()) {
       const bool slow = state == State::HOME_Z_SLOW;
       zAxis.freeze();
-      contactStable = false;
-      enter(slow ? State::HOME_Z_SLOW_CONTACT : State::HOME_Z_FAST_CONTACT, now);
+      enter(slow ? State::HOME_Z_SLOW_CONTACT : State::HOME_Z_FAST_CONTACT,
+            now);
     }
     break;
   case State::HOME_Z_FAST_CONTACT:
   case State::HOME_Z_SLOW_CONTACT:
-    if (digitalRead(Z_HOME_SWITCH) == LOW) {
-      if (!contactStable) {
-        contactStable = true;
-        contactAt = now;
-      }
-      if (now - contactAt >= DEBOUNCE_MS && zAxis.velocity == 0) {
+    if (homeSwitchStable(homeButton, Z_HOME_SWITCH, now) &&
+        zAxis.velocity == 0) {
+      if (homeButton.down()) {
         const bool slow = state == State::HOME_Z_SLOW_CONTACT;
         zAxis.zero();
         if (slow) {
@@ -376,60 +543,100 @@ void runState(uint32_t now) {
           enter(State::HOME_Z_BACKOFF, now);
           zAxis.moveTo(Z_HOME_BACKOFF, Z_HOME_VMAX, now);
         }
+      } else {
+        fault(F("Z-Taster nach bestaetigtem Kontakt freigegeben"), now);
       }
-    } else {
-      contactStable = false;
     }
     break;
   case State::HOME_Z_BACKOFF:
-    if (zAxis.arrived()) {
-      if (digitalRead(Z_HOME_SWITCH) == LOW) {
+    if (zAxis.arrived() && homeSwitchStable(homeButton, Z_HOME_SWITCH, now)) {
+      if (homeButton.down()) {
         fault(F("Z-Taster loest nach Rueckfahrt nicht"), now);
-      } else if (!homeButton.down()) {
+      } else {
         startZSeek(true, now);
       }
     }
     break;
   case State::HOME_Z_CLEAR:
-    if (zAxis.arrived()) {
-      if (digitalRead(Z_HOME_SWITCH) == LOW) {
+    if (zAxis.arrived() && homeSwitchStable(homeButton, Z_HOME_SWITCH, now) &&
+        homeSwitchStable(xHomeButton, X_HOME_SWITCH, now)) {
+      if (homeButton.down()) {
         fault(F("Z-Taster bleibt nach Freifahrt aktiv"), now);
         break;
       }
-      if (homeButton.down()) {
-        break;
+      if (xHomeButton.down()) {
+        enter(State::HOME_X_RELEASE, now);
+        xAxis.moveTo(xAxis.position + X_HOME_BACKOFF, X_HOME_VMAX, now);
+      } else {
+        startXSeek(false, now);
       }
-      homeStartPosition = xAxis.position;
-      stallArmed = false;
-      xAxis.driver.sg_stop(false);
-      xAxis.driver.TCOOLTHRS(X_STALL_TCOOLTHRS);
-      xAxis.driver.THIGH(0);
-      xAxis.driver.sgt(X_STALL_THRESHOLD);
-      xAxis.driver.sfilt(true);
-      xAxis.seekNegative(X_HOME_VMAX, now);
-      enter(State::HOME_X_SEEK, now);
     }
     break;
-  // StallGuard wird waehrend des Anlaufs ignoriert und erst bei stabiler
-  // Referenzgeschwindigkeit aktiviert. Nach dem Stall wird der Anschlag genullt.
-  case State::HOME_X_SEEK:
-    if (!stallArmed) {
-      if (now - stateAt >= X_STALL_ARM_MS && xAxis.velocity == -static_cast<int32_t>(X_HOME_VMAX)) {
-        xAxis.driver.sg_stop(true);
-        stallArmed = true;
+  // X wird nach 100 ms stabilem Kontakt abgebremst. Der zweite Kontakt
+  // nach der langsamen Suche definiert den Nullpunkt.
+  case State::HOME_X_RELEASE:
+    if (xAxis.arrived() && homeSwitchStable(xHomeButton, X_HOME_SWITCH, now)) {
+      if (xHomeButton.down()) {
+        fault(F("X-Taster loest nicht"), now);
+      } else {
+        startXSeek(false, now);
       }
-    } else if ((xAxis.rampStatus & (1UL << 6)) != 0) {
-      xAxis.zero();
-      xAxis.driver.sg_stop(false);
-      xAxis.driver.TCOOLTHRS(0);
-      xReferenced = true;
-      enter(State::HOME_X_BACKOFF, now);
-      xAxis.moveTo(X_HOME_BACKOFF, X_HOME_VMAX, now);
+    }
+    break;
+  case State::HOME_X_FAST:
+  case State::HOME_X_SLOW:
+    if (homeSwitchStable(xHomeButton, X_HOME_SWITCH, now) &&
+        xHomeButton.down()) {
+      const bool slow = state == State::HOME_X_SLOW;
+      xAxis.freeze();
+      enter(slow ? State::HOME_X_SLOW_CONTACT : State::HOME_X_FAST_CONTACT,
+            now);
+    }
+    break;
+  case State::HOME_X_FAST_CONTACT:
+  case State::HOME_X_SLOW_CONTACT:
+    if (homeSwitchStable(xHomeButton, X_HOME_SWITCH, now) &&
+        xAxis.velocity == 0) {
+      if (xHomeButton.down()) {
+        const bool slow = state == State::HOME_X_SLOW_CONTACT;
+        xAxis.zero();
+        if (slow) {
+          xReferenced = true;
+          enter(State::HOME_X_CLEAR, now);
+        } else {
+          enter(State::HOME_X_BACKOFF, now);
+        }
+        xAxis.moveTo(X_HOME_BACKOFF, X_HOME_VMAX, now);
+      } else {
+        fault(F("X-Taster nach bestaetigtem Kontakt freigegeben"), now);
+      }
     }
     break;
   case State::HOME_X_BACKOFF:
-    if (xAxis.arrived()) {
-      beginParking(now);
+    if (xAxis.arrived() && homeSwitchStable(xHomeButton, X_HOME_SWITCH, now)) {
+      if (xHomeButton.down()) {
+        fault(F("X-Taster loest nach Rueckfahrt nicht"), now);
+      } else {
+        startXSeek(true, now);
+      }
+    }
+    break;
+  case State::HOME_X_CLEAR:
+    if (xAxis.arrived() && homeSwitchStable(xHomeButton, X_HOME_SWITCH, now)) {
+      if (xHomeButton.down()) {
+        fault(F("X-Taster bleibt nach Freifahrt aktiv"), now);
+      } else {
+        lastInputAt = now;
+        if (bootSequence) {
+          // Einschaltablauf: nach dem Nullen direkt in den Standby.
+          bootSequence = false;
+          xAxis.freeze();
+          zAxis.freeze();
+          enterStandby(now);
+        } else {
+          enterManual(now);
+        }
+      }
     }
     break;
   // Parken und Wecken: seitlich nur bei angehobenem Haken fahren; erst nach
@@ -457,10 +664,7 @@ void runState(uint32_t now) {
     if (now - stateAt >= MAGNET_RELEASE_MS) {
       xAxis.freeze();
       zAxis.freeze();
-      xAxis.enable(false);
-      zAxis.enable(false);
-      relay(SNOWGLOBE_RELAY, true);
-      enter(State::STANDBY, now);
+      enterStandby(now);
     }
     break;
   case State::STANDBY:
@@ -468,29 +672,11 @@ void runState(uint32_t now) {
       beginWake(now);
     }
     break;
-  case State::WAKE_RAISE:
-    if (zAxis.arrived()) {
-      enterManual(now);
-    }
-    break;
-  // Manuelle Joysticksteuerung: kontinuierliche Fahrt, solange gehalten.
+  // Manuelle Joysticksteuerung wartet auf abgeschlossene Jog-Segmente.
   case State::MANUAL:
     runManual(now);
     break;
-  case State::PICK_ALIGN:
-    if (xAxis.arrived()) {
-      enter(State::PICK_LOWER, now);
-      moveZ(HOODS[activeHood].bottomZ, now);
-    }
-    break;
-  // Greifen nur ueber einer Platte: exakt ausrichten, absenken, Magnet setzen,
-  // anheben und nur die Beleuchtung dieser Haube einschalten.
-  case State::PICK_LOWER:
-    if (zAxis.arrived()) {
-      magnet(true);
-      enter(State::MAGNET_SETTLE, now);
-    }
-    break;
+  // Nach dem Greifen anheben und nur die Beleuchtung dieser Haube einschalten.
   case State::MAGNET_SETTLE:
     if (now - stateAt >= MAGNET_SETTLE_MS) {
       enter(State::LIFT, now);
@@ -537,6 +723,127 @@ void runState(uint32_t now) {
   }
 }
 
+#if CRANE_SERIAL_OUTPUT
+// Namen statt nur der internen Nummern erleichtern das Einmessen.
+const __FlashStringHelper *stateName(State current) {
+  switch (current) {
+  case State::LOCKED:
+    return F("LOCKED");
+  case State::LED_TEST_BACKGROUND:
+    return F("LED_TEST_BACKGROUND");
+  case State::LED_TEST_HOODS:
+    return F("LED_TEST_HOODS");
+  case State::HOME_SWITCH_INIT:
+    return F("HOME_SWITCH_INIT");
+  case State::HOME_Z_RELEASE:
+    return F("HOME_Z_RELEASE");
+  case State::HOME_Z_FAST:
+    return F("HOME_Z_FAST");
+  case State::HOME_Z_FAST_CONTACT:
+    return F("HOME_Z_FAST_CONTACT");
+  case State::HOME_Z_BACKOFF:
+    return F("HOME_Z_BACKOFF");
+  case State::HOME_Z_SLOW:
+    return F("HOME_Z_SLOW");
+  case State::HOME_Z_SLOW_CONTACT:
+    return F("HOME_Z_SLOW_CONTACT");
+  case State::HOME_Z_CLEAR:
+    return F("HOME_Z_CLEAR");
+  case State::HOME_X_RELEASE:
+    return F("HOME_X_RELEASE");
+  case State::HOME_X_FAST:
+    return F("HOME_X_FAST");
+  case State::HOME_X_FAST_CONTACT:
+    return F("HOME_X_FAST_CONTACT");
+  case State::HOME_X_BACKOFF:
+    return F("HOME_X_BACKOFF");
+  case State::HOME_X_SLOW:
+    return F("HOME_X_SLOW");
+  case State::HOME_X_SLOW_CONTACT:
+    return F("HOME_X_SLOW_CONTACT");
+  case State::HOME_X_CLEAR:
+    return F("HOME_X_CLEAR");
+  case State::PARK_RAISE:
+    return F("PARK_RAISE");
+  case State::PARK_ALIGN:
+    return F("PARK_ALIGN");
+  case State::PARK_LOWER:
+    return F("PARK_LOWER");
+  case State::PARK_SETTLE:
+    return F("PARK_SETTLE");
+  case State::STANDBY:
+    return F("STANDBY");
+  case State::MANUAL:
+    return F("MANUAL");
+  case State::MAGNET_SETTLE:
+    return F("MAGNET_SETTLE");
+  case State::LIFT:
+    return F("LIFT");
+  case State::SHOW:
+    return F("SHOW");
+  case State::LOWER:
+    return F("LOWER");
+  case State::RELEASE:
+    return F("RELEASE");
+  case State::CLEAR:
+    return F("CLEAR");
+  case State::FAULT:
+    return F("FAULT");
+  }
+  return F("UNKNOWN");
+}
+
+void reportStatus(uint32_t now) {
+  static uint32_t lastStatusAt = 0;
+  if (now - lastStatusAt < 1000) {
+    return;
+  }
+  lastStatusAt = now;
+  Serial.print(F("Zustand="));
+  Serial.print(stateName(state));
+  if (axesInitialized) {
+    xAxis.sample();
+    zAxis.sample();
+    Serial.print(F(" X_steps="));
+    Serial.print(xAxis.position);
+    Serial.print(F(" X_mm="));
+    Serial.print(xAxis.position / X_STEPS_PER_MM);
+    Serial.print(F(" X_ziel="));
+    Serial.print(xAxis.target);
+    Serial.print(F(" X_v="));
+    Serial.print(xAxis.velocity);
+    Serial.print(F(" Z_steps="));
+    Serial.print(zAxis.position);
+    Serial.print(F(" Z_mm="));
+    Serial.print(zAxis.position / Z_STEPS_PER_MM);
+    Serial.print(F(" Z_ziel="));
+    Serial.print(zAxis.target);
+    Serial.print(F(" Z_v="));
+    Serial.print(zAxis.velocity);
+  } else {
+    Serial.print(F(" Achsen=nicht_initialisiert"));
+  }
+  Serial.print(F(" X_ref="));
+  Serial.print(xReferenced);
+  Serial.print(F(" Z_ref="));
+  Serial.print(zReferenced);
+  Serial.print(F(" X_home="));
+  Serial.print(xHomeButton.down());
+  Serial.print(F(" Z_home="));
+  Serial.print(homeButton.down());
+  Serial.print(F(" Haube_aktiv="));
+  Serial.print(activeHood + 1);
+  Serial.print(F(" Magnet="));
+  Serial.print(magnetOn);
+  Serial.print(F(" Hintergrund="));
+  Serial.print(backgroundLevel);
+  Serial.print(F(" Kugeln="));
+  Serial.print(digitalRead(SNOWGLOBE_RELAY) == RELAY_ON);
+  Serial.print(F(" Start_LED="));
+  Serial.println(digitalRead(STANDBY_LED) == HIGH);
+}
+#endif
+
 void setup() {
   CRANE_SERIAL_BEGIN(115200);
   // Erst OUTPUT setzen und danach den sicheren AUS-Pegel schreiben. Beim
@@ -547,6 +854,8 @@ void setup() {
   relay(SNOWGLOBE_RELAY, false);
   pinMode(STANDBY_LED, OUTPUT);
   digitalWrite(STANDBY_LED, LOW);
+  pinMode(BACKGROUND_LED, OUTPUT);
+  analogWrite(BACKGROUND_LED, 0);
   for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
     pinMode(HOODS[i].lightA, OUTPUT);
     pinMode(HOODS[i].lightB, OUTPUT);
@@ -556,21 +865,10 @@ void setup() {
   pinMode(Z_CS, OUTPUT);
   digitalWrite(X_CS, HIGH);
   digitalWrite(Z_CS, HIGH);
-  pinMode(SS, OUTPUT); // Mega Hardware-SS (53) muss fuer SPI Master OUTPUT sein.
+  pinMode(SS,
+          OUTPUT); // Mega Hardware-SS (53) muss fuer SPI Master OUTPUT sein.
   digitalWrite(SS, HIGH);
   SPI.begin();
-  // Auch nach MCU-Reset autonome Rampen und Chopper zuerst anhalten.
-  xAxis.driver.RAMPMODE(3);
-  zAxis.driver.RAMPMODE(3);
-  xAxis.enable(false);
-  zAxis.enable(false);
-  // Lampentest: jede Haube nacheinander mit beiden Kanaelen. Blockieren ist hier
-  // unkritisch, weil die Motoren noch stromlos sind.
-  for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
-    lights(i, true);
-    delay(LAMP_TEST_MS);
-    lights(i, false);
-  }
   const uint32_t now = millis();
   startButton.begin(now);
   upButton.begin(now);
@@ -578,36 +876,32 @@ void setup() {
   leftButton.begin(now);
   rightButton.begin(now);
   homeButton.begin(now);
-  if (!CONFIGURATION_CONFIRMED || !configurationValid()) {
-    CRANE_SERIAL_PRINTLN(
-        F("GESPERRT: Config.h kalibrieren und bestaetigen. Kein Ausschalt-Signal!"));
-    return;
-  }
-  xAxis.begin(X_CURRENT_MA, X_REVERSE, 0.5f);
-  zAxis.begin(Z_CURRENT_MA, Z_REVERSE, 1.0f);
-  if (!driverHealthy(xAxis) || !driverHealthy(zAxis)) {
-    fault(F("TMC5160 nicht bereit / SD_MODE nicht LOW"), now);
-    return;
-  }
-  xAxis.enable(true);
-  zAxis.enable(true);
-  lastMovementAt = now;
+  xHomeButton.begin(now);
+  // Auch nach MCU-Reset autonome Rampen und Chopper zuerst anhalten.
+  xAxis.driver.VMAX(0);
+  zAxis.driver.VMAX(0);
+  xAxis.driver.RAMPMODE(1);
+  zAxis.driver.RAMPMODE(1);
+  xAxis.enable(false);
+  zAxis.enable(false);
+  lastInputAt = now;
   lastControlAt = now;
-  lastHealthAt = now;
-  if (homeButton.down()) {
-    enter(State::HOME_Z_RELEASE, now);
-    zAxis.moveTo(zAxis.position + Z_HOME_BACKOFF, Z_HOME_VMAX, now);
-  } else {
-    startZSeek(false, now);
-  }
+  setBackground(BACKGROUND_BRIGHTNESS);
+  enter(State::LED_TEST_BACKGROUND, now);
 }
 
 // Ein kurzer periodischer Loop versorgt die Entprellung, Treiberdiagnose,
 // Positionsabfrage und Zustandsmaschine, ohne blockierende delays.
 void loop() {
   const uint32_t now = millis();
+#if CRANE_SERIAL_OUTPUT
+  reportStatus(now);
+#endif
+  updateBackground(now);
+  updateStandbyLed(now);
   if (state == State::LOCKED || state == State::FAULT) {
-    digitalWrite(STANDBY_LED, (now / 250) % 2 ? HIGH : LOW);
+    xHomeButton.update(now);
+    homeButton.update(now);
     return; // Fehler nur nach manueller Pruefung und Reset quittieren.
   }
   if (now - lastControlAt < CONTROL_PERIOD_MS) {
@@ -620,19 +914,21 @@ void loop() {
   leftButton.update(now);
   rightButton.update(now);
   homeButton.update(now);
-  const int32_t oldX = xAxis.position;
-  const int32_t oldZ = zAxis.position;
+  xHomeButton.update(now);
+  if (startButton.down() || !noJoystick()) {
+    lastInputAt = now;
+  }
+  // Standby und LED-Test laufen mit stromlosen Motoren: nur Taster einlesen,
+  // ohne Referenzkontakte oder stromlose Treiber als Fehler zu werten.
+  if (state == State::STANDBY || state == State::LED_TEST_BACKGROUND ||
+      state == State::LED_TEST_HOODS) {
+    runState(now);
+    return;
+  }
   xAxis.sample();
   zAxis.sample();
-  if (xAxis.position != oldX || zAxis.position != oldZ || xAxis.velocity != 0 ||
-      zAxis.velocity != 0) {
-    lastMovementAt = now;
-  }
   if (!checkSafety(now)) {
     return;
   }
   runState(now);
-  if (state != State::FAULT) {
-    digitalWrite(STANDBY_LED, state == State::STANDBY ? HIGH : LOW);
-  }
 }
