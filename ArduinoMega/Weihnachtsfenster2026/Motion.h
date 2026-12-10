@@ -82,6 +82,25 @@ public:
     driver.RAMPMODE(0);
   }
 
+  // Bremst eine laufende Positionierfahrt mit der normalen Rampe ab. Das neue
+  // Ziel liegt hinter dem Bremsweg v^2 / (256 * AMAX) plus einem Regelzyklus
+  // Reserve und bleibt innerhalb [lowest, highest].
+  void decelerate(int32_t lowest, int32_t highest, uint32_t now) {
+    const int32_t speed = abs(velocity);
+    const int32_t brake = static_cast<int32_t>(static_cast<int64_t>(speed) * speed /
+                                               (256L * Config::ACCELERATION)) +
+                          speed / 64 + 1;
+    int32_t stop = position;
+    if (velocity > 0) {
+      stop += brake;
+    } else if (velocity < 0) {
+      stop -= brake;
+    }
+    target = constrain(stop, lowest, highest);
+    commandAt = now;
+    driver.XTARGET(target);
+  }
+
   // Konstantfahrt in negativer Richtung, nur fuer die begrenzte Referenzsuche.
   void seekNegative(uint32_t speed, uint32_t now) {
     commandAt = now;
@@ -172,7 +191,7 @@ enum class State : uint8_t {
   PARK_SETTLE,         // Magnet sicher loesen, dann Motorstrom abschalten.
   STANDBY,             // Motoren aus, Schneekugeln an; Starttaster weckt den Kran.
   WAKE_RAISE,          // Motoren aktivieren und Haken vor Joystickfreigabe anheben.
-  MANUAL,              // Begrenzte Joystick-Jogbewegungen und Standby-Ueberwachung.
+  MANUAL,              // Kontinuierliche Joystickfahrt und Standby-Ueberwachung.
   PICK_ALIGN,          // X exakt auf die erkannte Eisenplatte ausrichten.
   PICK_LOWER,          // Nur ueber der Platte automatisch ganz absenken.
   MAGNET_SETTLE,       // Magnet anziehen lassen, bevor gehoben wird.

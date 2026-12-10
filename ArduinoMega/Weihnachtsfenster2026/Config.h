@@ -18,7 +18,7 @@ constexpr uint16_t X_CURRENT_MA = 600; // RMS; 600 mA RMS entspricht ca. 849 mA 
 constexpr uint16_t Z_CURRENT_MA = 600;
 constexpr uint16_t MOTOR_FULL_STEPS_PER_REV = 200;
 constexpr uint16_t MICROSTEPS = 256;
-constexpr bool X_REVERSE = false;
+constexpr bool X_REVERSE = true; // X=0 links: Referenzfahrt (negativ) faehrt nach links.
 constexpr bool Z_REVERSE = false;
 
 // Naeherungswerte der Mechanik. Fuer X wird der 20-mm-Antrieb als Riemenscheibe
@@ -71,10 +71,10 @@ constexpr uint8_t HOOD_COUNT = 4;
 // X-Mitten und Ablagepositionen sind Beispiele in Millimetern; auf der Anlage
 // messen und anpassen. Pins und Helligkeiten ebenfalls pruefen.
 constexpr Hood HOODS[HOOD_COUNT] = {
-    {stepsForMm(160, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 2, 3, 200, 200},
-    {stepsForMm(485, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 4, 5, 200, 200},
-    {stepsForMm(815, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 6, 7, 200, 200},
-    {stepsForMm(1140, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 8, 9, 200, 200}};
+    {stepsForMm(160, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 2, 3, 255, 255},
+    {stepsForMm(485, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 4, 5, 255, 255},
+    {stepsForMm(815, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 6, 7, 255, 255},
+    {stepsForMm(1140, X_STEPS_PER_MM), stepsForMm(310, Z_STEPS_PER_MM), 8, 9, 255, 255}};
 constexpr uint8_t PARK_HOOD = 0;
 
 // Kalibrierte Achskoordinaten: X=0 am linken StallGuard-Anschlag; Z=0 am oberen
@@ -89,8 +89,6 @@ constexpr int32_t Z_FREE_LIMIT = stepsForMm(220, Z_STEPS_PER_MM);
 constexpr int32_t PLATE_X_TOLERANCE = stepsForMm(10, X_STEPS_PER_MM);
 constexpr int32_t RELEASE_LIFT = stepsForMm(30, Z_STEPS_PER_MM);
 constexpr int32_t LIGHT_LIFT_THRESHOLD = stepsForMm(5, Z_STEPS_PER_MM);
-constexpr int32_t X_JOG_STEPS = stepsForMm(5, X_STEPS_PER_MM); // 5 mm je X-Tastenschritt.
-constexpr int32_t Z_JOG_STEPS = stepsForMm(5, Z_STEPS_PER_MM); // 5 mm je Z-Tastenschritt.
 
 // Freifahrwege nach einem Tastkontakt begrenzen die Suchfahrt und vermeiden
 // wiederholtes Anfahren des Endanschlags.
@@ -112,12 +110,13 @@ constexpr uint32_t X_STALL_TCOOLTHRS = 0xFFFFF;
 constexpr uint32_t X_STALL_ARM_MS = 300;
 
 // Zeitgrenzen, Tasterentprellung und nicht blockierende Ablaufzeiten in Millisekunden.
-constexpr uint32_t HOME_TIMEOUT_MS = 30000;
-constexpr uint32_t MOVE_TIMEOUT_MS = 30000;
+constexpr uint32_t HOME_TIMEOUT_MS = 300000; // X-Suche ueber den ganzen Weg dauert ca. 4 min.
+constexpr uint32_t MOVE_TIMEOUT_MS = 180000; // Voller X-Weg dauert bei X_VMAX ca. 2 min.
 constexpr uint32_t DEBOUNCE_MS = 25;
 constexpr uint32_t MAGNET_SETTLE_MS = 300;
 constexpr uint32_t MAGNET_RELEASE_MS = 300;
 constexpr uint32_t SHOW_TIME_MS = 5000;
+constexpr uint32_t LAMP_TEST_MS = 2000; // Je Haube beim Start, nacheinander.
 constexpr uint32_t STANDBY_TIMEOUT_MS = 180000;
 constexpr uint32_t CONTROL_PERIOD_MS = 10;
 constexpr uint32_t HEALTH_PERIOD_MS = 100;

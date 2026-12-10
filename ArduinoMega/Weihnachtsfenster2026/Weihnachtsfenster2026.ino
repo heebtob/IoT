@@ -47,6 +47,8 @@ bool stallArmed = false;
 bool magnetOn = false;
 bool joystickReleased = false;
 bool contactStable = false;
+int8_t jogX = 0; // Laufende Joystickfahrt: -1, 0 oder +1.
+int8_t jogZ = 0;
 uint32_t contactAt = 0;
 
 // Relaispolaritaet zentral umsetzen, damit Ein- und Ausschalten konsistent sind.
@@ -104,8 +106,7 @@ bool configurationValid() {
       Z_MOTOR_GEAR_DIAMETER_MM <= 0 || Z_DRUM_GEAR_DIAMETER_MM <= 0 ||
       Z_CABLE_DRUM_DIAMETER_MM <= 0 || X_MIN <= 0 || X_MAX <= X_MIN || Z_MIN <= 0 ||
       Z_MAX <= Z_MIN || Z_LIFT < Z_MIN || Z_LIFT >= Z_FREE_LIMIT || Z_FREE_LIMIT >= Z_MAX ||
-      PLATE_X_TOLERANCE <= 0 || X_JOG_STEPS <= 0 || Z_JOG_STEPS <= 0 ||
-      X_JOG_STEPS > X_MAX - X_MIN || Z_JOG_STEPS > Z_FREE_LIMIT - Z_MIN || RELEASE_LIFT <= 0 ||
+      PLATE_X_TOLERANCE <= 0 || RELEASE_LIFT <= 0 ||
       LIGHT_LIFT_THRESHOLD <= 0 || X_HOME_BACKOFF < X_MIN || X_HOME_BACKOFF > X_MAX ||
       Z_HOME_BACKOFF <= 0 || Z_HOME_BACKOFF >= Z_FREE_LIMIT || X_HOME_MAX_TRAVEL <= X_MAX ||
       Z_HOME_MAX_TRAVEL <= Z_MAX || X_VMAX == 0 || Z_VMAX == 0 || X_VMAX > 0x7FFFFF ||
@@ -204,33 +205,50 @@ void beginWake(uint32_t now) {
 void enterManual(uint32_t now) {
   lastMovementAt = now;
   joystickReleased = false; // Kein sofortiger erneuter Griff bei gehaltenem DOWN.
+  jogX = 0;
+  jogZ = 0;
   enter(State::MANUAL, now);
 }
 
-// Fuehrt maximal einen Jog-Schritt je Tastendruck aus. DOWN an der freien
-// Tiefengrenze startet nur dann die Automatik, wenn X ueber einer Eisenplatte ist.
+// Solange eine Joysticktaste gehalten wird, faehrt die Achse kontinuierlich
+// bis zur Weggrenze; beim Loslassen bremst sie mit der normalen Rampe ab.
+// DOWN an der freien Tiefengrenze startet nur dann die Automatik, wenn X ueber
+// einer Eisenplatte ist.
 void runManual(uint32_t now) {
   if (noJoystick()) {
     joystickReleased = true;
   }
-  if (!atRest()) {
+  const int8_t xDirection = joystickReleased ? rightButton.held() - leftButton.held() : 0;
+  const int8_t zDirection = joystickReleased ? downButton.held() - upButton.held() : 0;
+
+  // Laufende Jogfahrt beenden, wenn die Richtung wechselt oder das Ende erreicht ist.
+  if (jogZ != 0 && (zDirection != jogZ || zAxis.arrived())) {
+    if (!zAxis.arrived()) {
+      zAxis.decelerate(Z_MIN, Z_FREE_LIMIT, now);
+    }
+    jogZ = 0;
+  }
+  if (jogX != 0 && (zDirection != 0 || xDirection != jogX || xAxis.arrived())) {
+    if (!xAxis.arrived()) {
+      xAxis.decelerate(X_MIN, X_MAX, now);
+    }
+    jogX = 0;
+  }
+  if (jogX != 0 || jogZ != 0 || !atRest()) {
     return;
   }
   if (now - lastMovementAt >= STANDBY_TIMEOUT_MS) {
     beginParking(now);
     return;
   }
-  if (!joystickReleased) {
-    return;
-  }
 
-  const int8_t xDirection = rightButton.held() - leftButton.held();
-  const int8_t zDirection = downButton.held() - upButton.held();
-  // Eine Achse pro Jog-Segment; Vertikal hat Vorrang.
+  // Eine Achse pro Jogfahrt; Vertikal hat Vorrang.
   if (zDirection < 0 && zAxis.position > Z_MIN) {
-    moveZ(max(Z_MIN, zAxis.position - Z_JOG_STEPS), now);
+    jogZ = -1;
+    moveZ(Z_MIN, now);
   } else if (zDirection > 0 && zAxis.position < Z_FREE_LIMIT) {
-    moveZ(min(Z_FREE_LIMIT, zAxis.position + Z_JOG_STEPS), now);
+    jogZ = 1;
+    moveZ(Z_FREE_LIMIT, now);
   } else if (zDirection > 0 && zAxis.position >= Z_FREE_LIMIT && xDirection == 0) {
     const int8_t hood = hoodAt(xAxis.position);
     if (hood >= 0 && zAxis.position == Z_FREE_LIMIT) {
@@ -239,8 +257,9 @@ void runManual(uint32_t now) {
       moveX(HOODS[activeHood].x, now);
     }
   } else if (zDirection == 0 && xDirection != 0 && zAxis.position <= Z_FREE_LIMIT) {
-    const int32_t target = constrain(xAxis.position + xDirection * X_JOG_STEPS, X_MIN, X_MAX);
+    const int32_t target = xDirection > 0 ? X_MAX : X_MIN;
     if (target != xAxis.position) {
+      jogX = xDirection;
       moveX(target, now);
     }
   }
@@ -454,7 +473,7 @@ void runState(uint32_t now) {
       enterManual(now);
     }
     break;
-  // Manuelle Joysticksteuerung wartet auf abgeschlossene Jog-Segmente.
+  // Manuelle Joysticksteuerung: kontinuierliche Fahrt, solange gehalten.
   case State::MANUAL:
     runManual(now);
     break;
@@ -540,6 +559,18 @@ void setup() {
   pinMode(SS, OUTPUT); // Mega Hardware-SS (53) muss fuer SPI Master OUTPUT sein.
   digitalWrite(SS, HIGH);
   SPI.begin();
+  // Auch nach MCU-Reset autonome Rampen und Chopper zuerst anhalten.
+  xAxis.driver.RAMPMODE(3);
+  zAxis.driver.RAMPMODE(3);
+  xAxis.enable(false);
+  zAxis.enable(false);
+  // Lampentest: jede Haube nacheinander mit beiden Kanaelen. Blockieren ist hier
+  // unkritisch, weil die Motoren noch stromlos sind.
+  for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
+    lights(i, true);
+    delay(LAMP_TEST_MS);
+    lights(i, false);
+  }
   const uint32_t now = millis();
   startButton.begin(now);
   upButton.begin(now);
@@ -547,11 +578,6 @@ void setup() {
   leftButton.begin(now);
   rightButton.begin(now);
   homeButton.begin(now);
-  // Auch nach MCU-Reset autonome Rampen und Chopper zuerst anhalten.
-  xAxis.driver.RAMPMODE(3);
-  zAxis.driver.RAMPMODE(3);
-  xAxis.enable(false);
-  zAxis.enable(false);
   if (!CONFIGURATION_CONFIRMED || !configurationValid()) {
     CRANE_SERIAL_PRINTLN(
         F("GESPERRT: Config.h kalibrieren und bestaetigen. Kein Ausschalt-Signal!"));
