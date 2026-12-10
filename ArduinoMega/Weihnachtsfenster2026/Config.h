@@ -17,7 +17,9 @@ constexpr uint16_t X_CURRENT_MA = 500; // RMS
 constexpr uint16_t Z_CURRENT_MA = 600;
 constexpr uint16_t MOTOR_FULL_STEPS_PER_REV = 200;
 constexpr uint16_t MICROSTEPS = 256;
-constexpr bool X_REVERSE = false; // X=0 links: Referenzfahrt (negativ) faehrt nach links.
+// Referenzfahrt sucht in negativer Richtung und muss nach links zum X-Taster
+// fahren. Faehrt X beim Start nach rechts, sofort ausschalten und umstellen.
+constexpr bool X_REVERSE = true;
 constexpr bool Z_REVERSE = true;
 
 // Naeherungswerte der Mechanik. Fuer X wird der 20-mm-Antrieb als Riemenscheibe
