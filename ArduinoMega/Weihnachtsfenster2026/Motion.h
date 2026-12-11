@@ -16,6 +16,7 @@ public:
   uint32_t commandAt = 0;
   bool moving = false;
   bool velocityMode = false;
+  bool readError = false;
 
   Axis(uint8_t cs, float rsense) : driver(cs, rsense) {}
 
@@ -55,9 +56,22 @@ public:
   // TMC toff=0 deaktiviert die Motorphasen; ein positiver Wert aktiviert sie.
   void enable(bool enabled) { driver.toff(enabled ? 4 : 0); }
 
-  // Liest Position und Geschwindigkeit vom Treiber.
+  // Liest Position und Geschwindigkeit vom Treiber. Einzelne gekippte Bits auf
+  // der SPI-Leitung wuerden sonst als Positionssprung einen Fehler ausloesen:
+  // Zwei aufeinanderfolgende Lesungen muessen bis auf einen Vollschritt
+  // uebereinstimmen. Gelingt das mehrfach nicht, wird readError gesetzt.
   void sample() {
-    position = driver.XACTUAL();
+    int32_t previous = driver.XACTUAL();
+    readError = true;
+    for (uint8_t i = 0; i < 3; ++i) {
+      const int32_t current = driver.XACTUAL();
+      if (abs(current - previous) <= Config::MICROSTEPS) {
+        position = current;
+        readError = false;
+        break;
+      }
+      previous = current;
+    }
     velocity = driver.VACTUAL();
   }
 

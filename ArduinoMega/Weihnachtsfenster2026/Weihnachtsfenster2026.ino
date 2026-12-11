@@ -53,8 +53,6 @@ int8_t jogX = 0;
 int8_t jogZ = 0;
 // Haube, die im LED-Test gerade leuchtet.
 uint8_t ledTestHood = 0;
-// Beim Einschalten wird nach dem Referenzieren geparkt statt freigegeben.
-bool bootSequence = false;
 #if CRANE_SERIAL_OUTPUT
 bool axesInitialized = false;
 #endif
@@ -139,7 +137,7 @@ void enter(State next, uint32_t now) {
   CRANE_SERIAL_PRINTLN(static_cast<uint8_t>(state));
 }
 
-// Standby nach dem Einschalt-Homing oder nach dem Parken auf der ersten Haube.
+// Standby erst nach dem kontrollierten Parken auf der ersten Haube.
 // Die naechste Bewegung erfolgt erst nach dem Startknopf.
 void enterStandby(uint32_t now) {
   xAxis.enable(false);
@@ -186,7 +184,7 @@ bool configurationValid() {
   if (X_RSENSE_OHM <= 0 || Z_RSENSE_OHM <= 0 || X_DRIVE_DIAMETER_MM <= 0 ||
       Z_MOTOR_GEAR_DIAMETER_MM <= 0 || Z_DRUM_GEAR_DIAMETER_MM <= 0 ||
       Z_CABLE_DRUM_DIAMETER_MM <= 0 || X_MIN <= 0 || X_MAX <= X_MIN ||
-      Z_MIN <= 0 || Z_MAX <= Z_MIN || Z_LIFT < Z_MIN ||
+      Z_MIN <= 0 || Z_MAX <= Z_MIN || Z_LIFT < Z_MIN || Z_SHOW < Z_MIN ||
       Z_LIFT >= Z_FREE_LIMIT || Z_FREE_LIMIT >= Z_MAX ||
       PLATE_X_TOLERANCE <= 0 || PICKUP_Z_TOLERANCE <= 0 ||
       RELEASE_LIFT <= PICKUP_Z_TOLERANCE || LIGHT_LIFT_THRESHOLD <= 0 ||
@@ -206,9 +204,9 @@ bool configurationValid() {
   for (uint8_t i = 0; i < HOOD_COUNT; ++i) {
     const Hood &h = HOODS[i];
     if (h.x < X_MIN + PLATE_X_TOLERANCE || h.x > X_MAX - PLATE_X_TOLERANCE ||
-        h.bottomZ - PICKUP_Z_TOLERANCE <= Z_FREE_LIMIT || h.bottomZ > Z_MAX ||
+        h.bottomZ <= Z_FREE_LIMIT || h.bottomZ > Z_MAX ||
         h.bottomZ - RELEASE_LIFT < Z_MIN ||
-        LIGHT_LIFT_THRESHOLD >= h.bottomZ - Z_LIFT) {
+        LIGHT_LIFT_THRESHOLD >= h.bottomZ - Z_SHOW) {
       return false;
     }
     for (uint8_t j = 0; j < i; ++j) {
@@ -330,7 +328,8 @@ void runManual(uint32_t now) {
     return;
   }
   const int8_t hood = hoodAt(xAxis.position);
-  if (hood >= 0 && zAxis.position >= HOODS[hood].bottomZ - PICKUP_Z_TOLERANCE &&
+  if (hood >= 0 && zAxis.position > Z_FREE_LIMIT &&
+      zAxis.position >= HOODS[hood].bottomZ - PICKUP_Z_TOLERANCE &&
       zAxis.position <= HOODS[hood].bottomZ) {
     activeHood = static_cast<uint8_t>(hood);
     magnet(true);
@@ -419,7 +418,7 @@ void beginWake(uint32_t now) {
   xReferenced = false;
   zReferenced = false;
   joystickReleased = false;
-  xAxis.begin(X_CURRENT_MA, X_REVERSE, 0.5f);
+  xAxis.begin(X_CURRENT_MA, X_REVERSE, 0.3f);
   zAxis.begin(Z_CURRENT_MA, Z_REVERSE, 1.0f);
 #if CRANE_SERIAL_OUTPUT
   axesInitialized = true;
@@ -447,6 +446,10 @@ bool checkSafety(uint32_t now) {
       fault(F("SPI, SD_MODE, Treiberreset, Temperatur oder Kurzschluss"), now);
       return false;
     }
+  }
+  if (xAxis.readError || zAxis.readError) {
+    fault(F("SPI-Positionswerte wiederholt widerspruechlich"), now);
+    return false;
   }
   if (zReferenced && state >= State::HOME_X_RELEASE &&
       (zAxis.position < Z_MIN || zAxis.position > Z_MAX)) {
@@ -523,7 +526,6 @@ void runState(uint32_t now) {
         break;
       }
       allLightsOff();
-      bootSequence = true;
       beginWake(now);
     }
     break;
@@ -657,15 +659,7 @@ void runState(uint32_t now) {
         fault(F("X-Taster bleibt nach Freifahrt aktiv"), now);
       } else {
         lastInputAt = now;
-        if (bootSequence) {
-          // Einschaltablauf: nach dem Nullen direkt in den Standby.
-          bootSequence = false;
-          xAxis.freeze();
-          zAxis.freeze();
-          enterStandby(now);
-        } else {
-          enterManual(now);
-        }
+        enterManual(now);
       }
     }
     break;
@@ -710,7 +704,7 @@ void runState(uint32_t now) {
   case State::MAGNET_SETTLE:
     if (now - stateAt >= MAGNET_SETTLE_MS) {
       enter(State::LIFT, now);
-      moveZ(Z_LIFT, now);
+      moveZ(Z_SHOW, now);
     }
     break;
   case State::LIFT:
