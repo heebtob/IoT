@@ -60,6 +60,12 @@ uint32_t backgroundFadeAt = 0;
 uint8_t backgroundLevel = 0;
 uint8_t backgroundFadeFrom = 0;
 uint8_t backgroundTarget = 0;
+TMCStatus xTmcStatus;
+TMCStatus zTmcStatus;
+uint32_t magnetChangedAt = 0;
+bool magnetChanged = false;
+constexpr uint32_t TMC_CRITICAL_MASK = (0x3UL << 12) | (0xDUL << 25);
+constexpr uint32_t TMC_WARNING_MASK = 1UL << 26; // OTPW allein stoppt nicht.
 
 // Relaispolaritaet zentral umsetzen, damit Ein- und Ausschalten konsistent
 // sind.
@@ -70,6 +76,10 @@ void relay(uint8_t pin, bool on) {
 // Magnetstatus wird separat gespeichert, damit Fehler ihn nicht versehentlich
 // loesen.
 void magnet(bool on) {
+  if (on != magnetOn) {
+    magnetChangedAt = millis();
+    magnetChanged = true;
+  }
   magnetOn = on;
   relay(MAGNET_RELAY, on);
 }
@@ -390,18 +400,157 @@ bool checkUnexpectedSwitches(uint32_t now) {
   return true;
 }
 
+void readTMCStatus(Axis &axis, TMCStatus &snapshot, uint32_t now) {
+  snapshot.previousVelocity = snapshot.velocity;
+  snapshot.velocity = axis.velocity;
+  snapshot.position = axis.position;
+  snapshot.target = axis.target;
+  snapshot.state = state;
+  snapshot.capturedAt = now;
+  snapshot.ioin = axis.driver.IOIN();
+  snapshot.gstat = axis.driver.GSTAT();
+  snapshot.drvStatus = axis.driver.DRV_STATUS();
+}
+
 // Prueft SPI-Verbindung, TMC5160-Kennung, SD_MODE, DRV_ENN und Treiberfehler.
-bool driverHealthy(Axis &axis) {
-  const uint32_t ioin = axis.driver.IOIN();
-  const uint8_t version = ioin >> 24;
+bool driverHealthy(const TMCStatus &snapshot) {
+  const uint8_t version = snapshot.ioin >> 24;
   // TMC5160 VERSION=0x30, SD_MODE muss LOW sein.
-  if (version != 0x30 || (ioin & ((1UL << 6) | (1UL << 4))) != 0) {
-    return false;
+  return version == 0x30 &&
+         (snapshot.ioin & ((1UL << 6) | (1UL << 4))) == 0 &&
+         (snapshot.gstat & 0x07) == 0 &&
+         (snapshot.drvStatus & TMC_CRITICAL_MASK) == 0;
+}
+
+#if CRANE_SERIAL_OUTPUT
+void printTMCError(char axis, const TMCStatus &snapshot) {
+  Serial.print(F("TMC5160 Achse: "));
+  Serial.println(axis);
+  Serial.print(F("GSTAT: 0x"));
+  Serial.println(snapshot.gstat, HEX);
+  Serial.print(F("DRV_STATUS: 0x"));
+  Serial.println(snapshot.drvStatus, HEX);
+  Serial.print(F("IOIN: 0x"));
+  Serial.println(snapshot.ioin, HEX);
+  Serial.print(F("Zeit_ms="));
+  Serial.print(snapshot.capturedAt);
+  Serial.print(F(" Zustand="));
+  Serial.println(stateName(snapshot.state));
+  Serial.print(F("Position="));
+  Serial.print(snapshot.position);
+  Serial.print(F(" Ziel="));
+  Serial.print(snapshot.target);
+  Serial.print(F(" Geschwindigkeit="));
+  Serial.println(snapshot.velocity);
+  Serial.print(F("Bewegung="));
+  if (snapshot.velocity == 0) {
+    Serial.println(snapshot.position == snapshot.target ? F("Stillstand")
+                                                        : F("Anfahren / Fahrt angefordert"));
+  } else if (abs(snapshot.velocity) < abs(snapshot.previousVelocity) ||
+             (snapshot.velocity < 0 && snapshot.target > snapshot.position) ||
+             (snapshot.velocity > 0 && snapshot.target < snapshot.position)) {
+    Serial.println(F("Bremsen"));
+  } else if (abs(snapshot.velocity) > abs(snapshot.previousVelocity)) {
+    Serial.println(F("Anfahren / Beschleunigen"));
+  } else {
+    Serial.println(F("Fahrt mit konstanter Geschwindigkeit"));
   }
-  const uint8_t gstat = axis.driver.GSTAT();
-  const uint32_t status = axis.driver.DRV_STATUS();
-  // Reset, Treiberfehler, Ladungspumpe; Uebertemperatur/Warnung, Kurzschluss.
-  return (gstat & 7) == 0 && (status & ((0x3UL << 12) | (0xFUL << 25))) == 0;
+  Serial.print(F("Magnet="));
+  Serial.print(magnetOn);
+  if (magnetChanged) {
+    Serial.print(F(" letzter_Schaltvorgang_vor_ms="));
+    Serial.print(snapshot.capturedAt - magnetChangedAt);
+  }
+  Serial.println();
+  if (snapshot.gstat & 0x01)
+    Serial.println(F("RESET: Treiber neu gestartet"));
+  if (snapshot.gstat & 0x02)
+    Serial.println(F("DRV_ERR: Treiberfehler"));
+  if (snapshot.gstat & 0x04)
+    Serial.println(F("UV_CP: Ladungspumpe Unterspannung"));
+  if (snapshot.drvStatus & (1UL << 12))
+    Serial.println(F("S2VSA: Kurzschluss Versorgung A"));
+  if (snapshot.drvStatus & (1UL << 13))
+    Serial.println(F("S2VSB: Kurzschluss Versorgung B"));
+  if (snapshot.drvStatus & (1UL << 25))
+    Serial.println(F("OT: Uebertemperatur"));
+  if (snapshot.drvStatus & TMC_WARNING_MASK)
+    Serial.println(F("OTPW: Temperaturvorwarnung"));
+  if (snapshot.drvStatus & (1UL << 27))
+    Serial.println(F("S2GA: Kurzschluss GND A"));
+  if (snapshot.drvStatus & (1UL << 28))
+    Serial.println(F("S2GB: Kurzschluss GND B"));
+  if ((snapshot.ioin >> 24) != 0x30)
+    Serial.println(F("SPI / VERSION: TMC5160-Kennung ungueltig"));
+  if (snapshot.ioin & (1UL << 6))
+    Serial.println(F("SD_MODE: nicht LOW"));
+  if (snapshot.ioin & (1UL << 4))
+    Serial.println(F("DRV_ENN: Treiber deaktiviert"));
+}
+#endif
+
+void reportTMCWarning(char axis, TMCStatus &snapshot) {
+  const bool warning = (snapshot.drvStatus & TMC_WARNING_MASK) != 0;
+#if CRANE_SERIAL_OUTPUT
+  if (warning && !snapshot.warningActive) {
+    Serial.println(F("WARNUNG: Temperaturvorwarnung, Betrieb bleibt aktiv"));
+    printTMCError(axis, snapshot);
+  } else if (!warning && snapshot.warningActive) {
+    Serial.print(F("Temperaturvorwarnung beendet, Achse "));
+    Serial.println(axis);
+  }
+#else
+  (void)axis;
+#endif
+  snapshot.warningActive = warning;
+}
+
+void faultWithTMCStatus(const __FlashStringHelper *reason, uint32_t now) {
+  // Vor serieller Ausgabe stoppen; die gespeicherten Werte nicht neu lesen.
+  fault(reason, now);
+#if CRANE_SERIAL_OUTPUT
+  printTMCError('X', xTmcStatus);
+  printTMCError('Z', zTmcStatus);
+#endif
+}
+
+uint16_t spiGlitchCount = 0;
+
+bool checkDrivers(uint32_t now) {
+  // Beide Achsen lesen, auch wenn die erste bereits einen Fehler meldet.
+  readTMCStatus(xAxis, xTmcStatus, now);
+  readTMCStatus(zAxis, zTmcStatus, now);
+  if (!driverHealthy(xTmcStatus) || !driverHealthy(zTmcStatus)) {
+    // Ein einzelnes gekipptes SPI-Bit sieht wie ein Treiberfehler aus. Echte
+    // Fehler bestehen fort oder sind im Treiber gespeichert; darum sofort neu
+    // lesen und nur einen bestaetigten Fehler als kritisch werten.
+    const TMCStatus firstX = xTmcStatus;
+    const TMCStatus firstZ = zTmcStatus;
+    readTMCStatus(xAxis, xTmcStatus, now);
+    readTMCStatus(zAxis, zTmcStatus, now);
+    if (!driverHealthy(xTmcStatus) || !driverHealthy(zTmcStatus)) {
+      faultWithTMCStatus(
+          F("SPI, SD_MODE, Treiberreset, Unterspannung, Temperatur oder Kurzschluss"), now);
+      return false;
+    }
+    ++spiGlitchCount;
+#if CRANE_SERIAL_OUTPUT
+    Serial.print(F("WARNUNG: SPI-Lesefehler, zweite Lesung in Ordnung. Anzahl="));
+    Serial.println(spiGlitchCount);
+    if (!driverHealthy(firstX)) {
+      printTMCError('X', firstX);
+    }
+    if (!driverHealthy(firstZ)) {
+      printTMCError('Z', firstZ);
+    }
+#else
+    (void)firstX;
+    (void)firstZ;
+#endif
+  }
+  reportTMCWarning('X', xTmcStatus);
+  reportTMCWarning('Z', zTmcStatus);
+  return true;
 }
 
 // Stromlose Achsen koennen ihre Position verlieren. Deshalb wird bei jedem
@@ -423,8 +572,7 @@ void beginWake(uint32_t now) {
 #if CRANE_SERIAL_OUTPUT
   axesInitialized = true;
 #endif
-  if (!driverHealthy(xAxis) || !driverHealthy(zAxis)) {
-    fault(F("TMC5160 nicht bereit / SD_MODE nicht LOW"), now);
+  if (!checkDrivers(millis())) {
     return;
   }
   xAxis.enable(true);
@@ -442,13 +590,18 @@ void beginWake(uint32_t now) {
 bool checkSafety(uint32_t now) {
   if (now - lastHealthAt >= HEALTH_PERIOD_MS) {
     lastHealthAt = now;
-    if (!driverHealthy(xAxis) || !driverHealthy(zAxis)) {
-      fault(F("SPI, SD_MODE, Treiberreset, Temperatur oder Kurzschluss"), now);
+    if (!checkDrivers(now)) {
       return false;
     }
   }
   if (xAxis.readError || zAxis.readError) {
-    fault(F("SPI-Positionswerte wiederholt widerspruechlich"), now);
+    readTMCStatus(xAxis, xTmcStatus, now);
+    readTMCStatus(zAxis, zTmcStatus, now);
+    faultWithTMCStatus(F("SPI-Positionswerte wiederholt widerspruechlich"), now);
+    CRANE_SERIAL_PRINT(F("SPI-Positionslesefehler X="));
+    CRANE_SERIAL_PRINT(xAxis.readError);
+    CRANE_SERIAL_PRINT(F(" Z="));
+    CRANE_SERIAL_PRINTLN(zAxis.readError);
     return false;
   }
   if (zReferenced && state >= State::HOME_X_RELEASE &&
@@ -893,6 +1046,8 @@ void setup() {
           OUTPUT); // Mega Hardware-SS (53) muss fuer SPI Master OUTPUT sein.
   digitalWrite(SS, HIGH);
   SPI.begin();
+  // Gilt fuer beide Treiber (statisch in TMCStepper).
+  xAxis.driver.setSPISpeed(SPI_SPEED_HZ);
   const uint32_t now = millis();
   startButton.begin(now);
   upButton.begin(now);

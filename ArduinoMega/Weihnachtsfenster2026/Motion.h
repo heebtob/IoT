@@ -53,26 +53,38 @@ public:
     sample();
   }
 
+  static void orderPair(int32_t &smaller, int32_t &larger) {
+    if (smaller > larger) {
+      const int32_t value = smaller;
+      smaller = larger;
+      larger = value;
+    }
+  }
+
   // TMC toff=0 deaktiviert die Motorphasen; ein positiver Wert aktiviert sie.
   void enable(bool enabled) { driver.toff(enabled ? 4 : 0); }
 
-  // Liest Position und Geschwindigkeit vom Treiber. Einzelne gekippte Bits auf
-  // der SPI-Leitung wuerden sonst als Positionssprung einen Fehler ausloesen:
-  // Zwei aufeinanderfolgende Lesungen muessen bis auf einen Vollschritt
-  // uebereinstimmen. Gelingt das mehrfach nicht, wird readError gesetzt.
+  // Liest Position und Geschwindigkeit vom Treiber. Ein einzelnes gekipptes
+  // Bit auf der SPI-Leitung darf keinen Positionssprung vortaeuschen: Von drei
+  // Lesungen wird der Median verwendet, der einen einzelnen Ausreisser
+  // unabhaengig von dessen Groesse verwirft. Liegt auch der Median nicht nahe
+  // bei einer zweiten Lesung, wird readError gesetzt.
   void sample() {
-    int32_t previous = driver.XACTUAL();
-    readError = true;
-    for (uint8_t i = 0; i < 3; ++i) {
-      const int32_t current = driver.XACTUAL();
-      if (abs(current - previous) <= Config::MICROSTEPS) {
-        position = current;
-        readError = false;
-        break;
-      }
-      previous = current;
+    int32_t low = driver.XACTUAL();
+    int32_t mid = driver.XACTUAL();
+    int32_t high = driver.XACTUAL();
+    orderPair(low, mid);
+    orderPair(mid, high);
+    orderPair(low, mid);
+    readError = min(mid - low, high - mid) > Config::MICROSTEPS;
+    if (!readError) {
+      position = mid;
     }
     velocity = driver.VACTUAL();
+    // Abgeschlossene Fahrten nicht weiter auf Zeit ueberwachen.
+    if (moving && arrived()) {
+      moving = false;
+    }
   }
 
   // Eine Achse gilt erst als angekommen, wenn Position und Geschwindigkeit
@@ -216,4 +228,17 @@ enum class State : uint8_t {
   RELEASE,       // Magnet loesen und auf den Abwurf warten.
   CLEAR,         // Haken von der Platte abheben.
   FAULT          // Bewegung einfrieren und Last/Motorstrom beibehalten.
+};
+
+struct TMCStatus {
+  uint32_t ioin = 0;
+  uint32_t drvStatus = 0;
+  uint8_t gstat = 0;
+  int32_t velocity = 0;
+  int32_t previousVelocity = 0;
+  int32_t position = 0;
+  int32_t target = 0;
+  uint32_t capturedAt = 0;
+  State state = State::LOCKED;
+  bool warningActive = false;
 };

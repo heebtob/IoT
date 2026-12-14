@@ -13,7 +13,7 @@ constexpr bool CONFIGURATION_CONFIRMED = true;
 // Sense-Widerstand und Phasenstrom muessen zum konkreten TMC5160-Modul passen.
 constexpr float X_RSENSE_OHM = 0.075f;
 constexpr float Z_RSENSE_OHM = 0.075f;
-constexpr uint16_t X_CURRENT_MA = 600; // RMS
+constexpr uint16_t X_CURRENT_MA = 700; // RMS
 constexpr uint16_t Z_CURRENT_MA = 700;
 constexpr uint16_t MOTOR_FULL_STEPS_PER_REV = 200;
 constexpr uint16_t MICROSTEPS = 256;
@@ -80,7 +80,7 @@ constexpr int32_t HOOD_BOTTOM_Z = stepsForMm(235, Z_STEPS_PER_MM);
 constexpr Hood HOODS[HOOD_COUNT] = {
     {stepsForMm(26, X_STEPS_PER_MM), HOOD_BOTTOM_Z, 2, 7, 200, 200},
     {stepsForMm(416, X_STEPS_PER_MM), HOOD_BOTTOM_Z, 5, 5, 200, 200},
-    {stepsForMm(820, X_STEPS_PER_MM), HOOD_BOTTOM_Z, 6, 8, 160, 160},
+    {stepsForMm(820, X_STEPS_PER_MM), HOOD_BOTTOM_Z, 26, 8, 255, 100},
     {stepsForMm(1217, X_STEPS_PER_MM), HOOD_BOTTOM_Z, 3, 4, 200, 200}};
 constexpr uint8_t PARK_HOOD = 0;
 
@@ -141,6 +141,8 @@ constexpr uint32_t STANDBY_LED_ON_MS = 1500;
 constexpr uint32_t STANDBY_LED_OFF_MS = 1000;
 constexpr uint32_t CONTROL_PERIOD_MS = 10;
 constexpr uint32_t HEALTH_PERIOD_MS = 100;
+// Niedriger SPI-Takt ist stoerfester; TMCStepper-Standard waeren 2 MHz.
+constexpr uint32_t SPI_SPEED_HZ = 500000;
 } // namespace Config
 
 static_assert(Config::X_CURRENT_MA > 0 && Config::X_CURRENT_MA <= 707,
